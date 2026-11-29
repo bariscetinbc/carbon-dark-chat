@@ -1,12 +1,15 @@
 mod data;
+mod prefs;
 mod state;
 mod theme;
 mod wa;
 
 use data::{
-    external_account, friendly_contact_name, initials_for, mark_delivery,
-    merge_message, Account, AccountKind, Chat, Delivery, Filter, Message, MessageKind,
+    chat_transcript, external_account, friendly_contact_name, initials_for, mark_delivery,
+    message_matches, safe_file_part, same_message_id, merge_message, Account, AccountKind, Chat,
+    Delivery, Filter, Message, MessageKind,
 };
+use std::collections::BTreeMap;
 use eframe::egui::{
     self, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
     Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextStyle, TextEdit, TextureHandle, Ui,
@@ -50,6 +53,9 @@ struct WaAccount {
     wa: WhatsApp,
     status: String,
     paired: bool,
+    /// True when this session opened from a saved link. A reconnect on such a
+    /// session is the phone confirming the same device again.
+    saved_link: bool,
     qr: Option<String>,
     qr_texture: Option<(String, TextureHandle)>,
 }
@@ -96,13 +102,78 @@ struct ChatApp {
     /// Account being renamed in Settings, and the edit buffer for its name.
     rename_account: Option<usize>,
     rename_input: String,
+    /// Delivery/read receipts that arrived before the phone confirmed a send,
+    /// kept until the temporary id is replaced by the real message id.
+    pending_receipts: BTreeMap<String, Delivery>,
     /// JID and expiry of the last "typing" presence, shown in the chat header.
     typing: Option<(String, f64)>,
-    anim_t: f64,
+    /// Faint wallpaper doodles behind the bubbles, as in ZapFast.
+    wallpaper: bool,
+    /// Searchable emoji panel that stays open while choosing.
+    emoji_open: bool,
+    emoji_query: String,
+    /// Search within the open conversation, separate from the chat-list search.
+    message_search_open: bool,
+    message_search: String,
 }
+
+/// Glyph, plain name and common search words. The short name is drawn beside
+/// the glyph so the picker is still usable without a colour emoji font.
+const EMOJI: &[(&str, &str, &str)] = &[
+    ("😀", "smile", "happy grin"),
+    ("😂", "laugh", "joy tears funny"),
+    ("🥰", "love", "heart affection"),
+    ("😊", "blush", "shy happy"),
+    ("😍", "heart eyes", "love wow"),
+    ("🤔", "thinking", "hmm consider"),
+    ("🙂", "slight smile", "okay"),
+    ("😎", "cool", "sunglasses"),
+    ("😭", "cry", "sad tears"),
+    ("😡", "angry", "mad"),
+    ("😴", "sleep", "tired zzz"),
+    ("🤯", "mind blown", "shock wow"),
+    ("👍", "thumbs up", "yes ok good"),
+    ("👎", "thumbs down", "no bad"),
+    ("👏", "clap", "applause bravo"),
+    ("🙌", "raise hands", "celebrate"),
+    ("🤝", "handshake", "deal thanks"),
+    ("🙏", "thanks", "please pray"),
+    ("💪", "strong", "muscle power"),
+    ("✌️", "peace", "victory"),
+    ("❤️", "red heart", "love"),
+    ("🧡", "orange heart", "love"),
+    ("💚", "green heart", "love"),
+    ("💙", "blue heart", "love"),
+    ("💜", "purple heart", "love"),
+    ("🔥", "fire", "hot lit"),
+    ("✨", "sparkles", "shine magic"),
+    ("🎉", "party", "celebrate birthday"),
+    ("🎂", "cake", "birthday"),
+    ("🌟", "star", "favourite shine"),
+    ("🌿", "leaf", "nature plant"),
+    ("🌈", "rainbow", "colour pride"),
+    ("☕", "coffee", "tea drink"),
+    ("🍕", "pizza", "food"),
+    ("🍔", "burger", "food"),
+    ("🐶", "dog", "puppy pet"),
+    ("🐱", "cat", "kitten pet"),
+    ("🚀", "rocket", "launch fast"),
+    ("💯", "hundred", "perfect score"),
+    ("✅", "check", "done yes"),
+    ("❌", "cross", "no wrong"),
+    ("⚠️", "warning", "careful"),
+    ("💡", "idea", "light bulb"),
+    ("📌", "pin", "important"),
+    ("📎", "paperclip", "attach file"),
+    ("📷", "camera", "photo picture"),
+    ("🎵", "music", "song audio"),
+    ("⏰", "alarm", "time reminder"),
+    ("🤖", "robot", "bot computer"),
+];
 
 impl ChatApp {
     fn new(ctx: &Context, shot: Option<Shot>) -> Self {
+        let prefs = prefs::Prefs::load();
         let (mut accounts, display_name) = match state::load() {
             Some(saved) => (saved.accounts, saved.display_name),
             None => (
@@ -111,12 +182,8 @@ impl ChatApp {
             ),
         };
         for account in &mut accounts {
-            if account.kind == AccountKind::WhatsApp {
-                // Scan-first privacy: nothing from a previous session is kept
-                // in memory or on disk until the phone is scanned again.
-                account.chats.clear();
-                account.contact_names.clear();
-            }
+            // Saved conversations stay on disk, but the UI keeps them hidden
+            // until the phone confirms this device again (see wa_paired).
             if account.initials.trim().is_empty() {
                 account.initials = initials_for(&account.name);
             }
@@ -140,10 +207,10 @@ impl ChatApp {
             filter: Filter::All,
             search: String::new(),
             draft: String::new(),
-            theme: ThemeChoice::Amoled,
+            theme: prefs.theme,
             applied_theme: None,
-            font_scale: 1.06,
-            cozy: true,
+            font_scale: prefs.font_scale,
+            cozy: prefs.cozy,
             settings_open: false,
             settings_page: SettingsPage::Appearance,
             account_menu: false,
@@ -154,11 +221,11 @@ impl ChatApp {
             menu_opened_this_frame: false,
             focused_message: None,
             playing_voice: None,
-            hide_previews: false,
-            notifications: true,
-            sound: true,
-            enter_sends: true,
-            app_lock: false,
+            hide_previews: prefs.hide_previews,
+            notifications: prefs.notifications,
+            sound: prefs.sound,
+            enter_sends: prefs.enter_sends,
+            app_lock: prefs.app_lock,
             locked: false,
             passcode: String::new(),
             toast: None,
@@ -170,8 +237,13 @@ impl ChatApp {
             new_service_url: AccountKind::Telegram.default_url().to_owned(),
             rename_account: None,
             rename_input: String::new(),
+            pending_receipts: BTreeMap::new(),
             typing: None,
-            anim_t: 0.0,
+            wallpaper: prefs.wallpaper,
+            emoji_open: false,
+            emoji_query: String::new(),
+            message_search_open: false,
+            message_search: String::new(),
         };
         app.setup_style(ctx);
         app.persist();
@@ -189,16 +261,22 @@ impl ChatApp {
         };
         let _ = std::fs::create_dir_all(state::data_dir());
         let path = state::data_dir().join(format!("{id}.db"));
-        // A stored companion link would reconnect without a scan. Erase it so
-        // every launch begins with a fresh QR code and no chat history.
-        wa::remove_store_files(&path);
+        // Keep a saved companion link so the phone can confirm it again on
+        // launch. Chat content is still hidden until that confirmation arrives.
+        let saved_link = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
+        let initial_status = if saved_link {
+            "Reconnecting to your phone…".to_owned()
+        } else {
+            "Opening WhatsApp…".to_owned()
+        };
         let fallback = state::data_dir().join(format!("wa-fallback-{idx}.db"));
-        wa::remove_store_files(&fallback);
+        let fallback_saved = std::fs::metadata(&fallback).is_ok_and(|m| m.len() > 0);
         match WhatsApp::start(path) {
             Ok(wa) => Some(WaAccount {
                 wa,
-                status: "Opening WhatsApp…".to_owned(),
+                status: initial_status,
                 paired: false,
+                saved_link,
                 qr: None,
                 qr_texture: None,
             }),
@@ -206,17 +284,102 @@ impl ChatApp {
                 wa: WhatsApp::start(fallback).expect("wa"),
                 status: format!("Could not start: {err}"),
                 paired: false,
+                saved_link: fallback_saved,
                 qr: None,
                 qr_texture: None,
             }),
         }
     }
 
-    fn persist(&self) {
-        state::save(&self.accounts, &self.display_name, "whatsapp");
+    fn current_prefs(&self) -> prefs::Prefs {
+        prefs::Prefs {
+            theme: self.theme,
+            font_scale: self.font_scale,
+            cozy: self.cozy,
+            wallpaper: self.wallpaper,
+            enter_sends: self.enter_sends,
+            hide_previews: self.hide_previews,
+            notifications: self.notifications,
+            sound: self.sound,
+            app_lock: self.app_lock,
+        }
     }
 
-    /// A WhatsApp account may only show chat content after a successful scan.
+    fn persist(&self) {
+        state::save(&self.accounts, &self.display_name);
+        self.current_prefs().save();
+    }
+
+    /// Every saved conversation joined as plain text, shared by both export paths.
+    fn all_chat_transcripts(&self) -> String {
+        let mut all = String::new();
+        for account in &self.accounts {
+            for chat in &account.chats {
+                all.push_str(&chat_transcript(
+                    &format!("{} / {}", account.name, chat.name),
+                    &chat.messages,
+                ));
+                all.push('\n');
+            }
+        }
+        all
+    }
+
+    /// A receipt can arrive before the phone echoes the real message id. Hold
+    /// the furthest state it reported until the temporary id is replaced.
+    fn take_early_receipts(&mut self, id: &str) -> Delivery {
+        let mut status = Delivery::Sent;
+        for (pending, state) in &self.pending_receipts {
+            if same_message_id(pending, id) {
+                status = Delivery::advance(status, *state);
+            }
+        }
+        self.pending_receipts
+            .retain(|pending, _| !same_message_id(pending, id));
+        status
+    }
+
+    /// Open the account list in Settings; `focus_name` jumps to the new-name field.
+    fn open_account_settings(&mut self, ctx: &Context, focus_name: bool) {
+        self.settings_page = SettingsPage::Accounts;
+        self.settings_open = true;
+        if focus_name {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("new_account_name")));
+        }
+    }
+
+    /// Save chat text to the app's own data folder. There is no extra file
+    /// dialog dependency; the toast tells the person exactly where it went.
+    fn save_chat(&mut self, ctx: &Context, all: bool) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let dir = crate::state::data_dir().join("exports");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.notify(format!("Could not create export folder: {err}"), ctx);
+            return;
+        }
+        let (name, text) = if all {
+            (format!("all-chats-{stamp}.txt"), self.all_chat_transcripts())
+        } else {
+            match self.chat() {
+                Some(chat) => (
+                    format!("{}-{stamp}.txt", safe_file_part(&chat.name)),
+                    chat_transcript(&chat.name, &chat.messages),
+                ),
+                None => return,
+            }
+        };
+        let path = dir.join(name);
+        match std::fs::write(&path, text) {
+            Ok(()) => self.notify(format!("Saved to {}", path.display()), ctx),
+            Err(err) => self.notify(format!("Could not save chat: {err}"), ctx),
+        }
+    }
+
+    /// A WhatsApp account may only show chat content after the phone confirms
+    /// the device, either by a fresh scan or by a saved-link reconnect.
     fn wa_paired(&self, ai: usize) -> bool {
         self.wa_accounts
             .get(ai)
@@ -224,7 +387,8 @@ impl ChatApp {
             .is_some_and(|w| w.paired)
     }
 
-    /// Drop every trace of chat content for one account until the next scan.
+    /// Hide chat content for one account until the phone confirms this device
+    /// again. Saved conversations remain on disk for an honest reconnect.
     fn clear_account_history(&mut self, ai: usize) {
         if let Some(account) = self.accounts.get_mut(ai) {
             account.chats.clear();
@@ -319,7 +483,7 @@ impl ChatApp {
             account.chats = merged;
         }
         if self.account == account_idx && !self.accounts[account_idx].chats.iter().any(|c| c.name == self.chat) {
-            self.chat = self.accounts[account_idx].chats.first().map(|c| c.name.clone()).unwrap_or_else(|| current_name);
+            self.chat = first_chat_name(&self.accounts, account_idx).unwrap_or(current_name);
         }
     }
 
@@ -348,11 +512,18 @@ impl ChatApp {
         let time = message.time.clone();
         let now = ctx.input(|i| i.time);
         let resolved = self.accounts[account_idx].contact_display_name(chat_jid, Some(name));
+        // A receipt can arrive before the phone echoes the send. Hold it until
+        // the real message id is known so the ticks are not lost in between.
+        let early_status = if message.outgoing {
+            self.take_early_receipts(&message.id)
+        } else {
+            Delivery::Sent
+        };
         let mut incoming = Message::text(&text, &time, message.outgoing);
         incoming.id = message.id.clone();
         incoming.timestamp = message.timestamp;
         incoming.delivery = if message.outgoing {
-            Delivery::Sent
+            early_status
         } else {
             Delivery::Delivered
         };
@@ -377,7 +548,7 @@ impl ChatApp {
                     row.id = incoming.id.clone();
                     row.time = incoming.time.clone();
                     row.timestamp = incoming.timestamp;
-                    row.delivery = Delivery::advance(row.delivery, Delivery::Sent);
+                    row.delivery = Delivery::advance(row.delivery, early_status);
                     row.born = now;
                     true
                 } else {
@@ -420,39 +591,67 @@ impl ChatApp {
                 while let Some(event) = wa.wa.try_recv() { events.push(event); }
             }
             for event in events {
-                // Only QR/status/link-state events may pass before a scan.
-                // Chat content is ignored until PairSuccess unlocks the account.
+                // Only link-state events may pass while chats are locked.
+                // Saved chat content is ignored until the phone confirms the
+                // device again, by a fresh scan or by a real reconnect.
                 let state_event = matches!(
                     &event,
                     UiEvent::Qr(_) | UiEvent::Status(_) | UiEvent::Paired
-                        | UiEvent::Unlinked | UiEvent::QrExpired
+                        | UiEvent::Reconnected | UiEvent::Unlinked | UiEvent::QrExpired
                 );
                 if !state_event && !self.wa_paired(ai) {
                     continue;
                 }
                 match event {
-                    UiEvent::Qr(code) => if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.qr_texture=None; wa.qr=Some(code); wa.paired=false; },
+                    UiEvent::Qr(code) => {
+                        let was_paired = self.wa_paired(ai);
+                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.qr_texture=None; wa.qr=Some(code); wa.paired=false; }
+                        // A new QR means this device is not confirmed, so saved
+                        // names and previews must not linger on screen.
+                        if was_paired { self.clear_account_history(ai); changed = true; }
+                    },
                     UiEvent::Status(text) => if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.status=text; },
                     UiEvent::Paired => {
-                        // Start from an empty chat model even if a late event
-                        // arrived before the scan completed.
-                        self.clear_account_history(ai);
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=true; wa.qr=None; wa.qr_texture=None; }
+                        // Only a first scan clears the model. A reconnect or a
+                        // repeated scan confirmation must not erase the chats
+                        // that just arrived from history sync.
+                        let was_paired = self.wa_paired(ai);
+                        if !was_paired { self.clear_account_history(ai); }
+                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=true; clear_qr(wa); wa.saved_link=true; }
                         if self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
                         changed = true;
                     },
+                    UiEvent::Reconnected => {
+                        let (was_paired, can_unlock) = match self.wa_accounts.get(ai).and_then(|w| w.as_ref()) {
+                            Some(wa) => (wa.paired, wa.paired || wa.saved_link),
+                            None => (false, false),
+                        };
+                        if let Some(wa)=self.wa_accounts[ai].as_mut() {
+                            wa.status = if can_unlock {
+                                "Connected — your chats are up to date".to_owned()
+                            } else {
+                                "Connected — scan to link a new phone".to_owned()
+                            };
+                            if can_unlock { wa.paired=true; clear_qr(wa); }
+                        }
+                        if can_unlock && self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
+                        changed |= can_unlock && !was_paired;
+                    },
                     UiEvent::Unlinked | UiEvent::QrExpired => {
                         self.clear_account_history(ai);
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=false; wa.qr=None; wa.qr_texture=None; }
+                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=false; wa.saved_link=false; clear_qr(wa); }
                         changed = true;
                     },
                     UiEvent::Chats(chats) => { self.merge_chats(ai, chats); changed = true; },
                     UiEvent::Message { chat, name, group, message } => { self.add_wa_message(ai, &chat, &name, group, message, ctx); changed = true; },
                     UiEvent::Sent { chat, local_id, real_id } => {
+                        // A read or delivery receipt may already be waiting for
+                        // this id; apply the furthest state it reported.
+                        let early_status = self.take_early_receipts(&real_id);
                         if let Some(c) = self.accounts[ai].chats.iter_mut().find(|c| c.peer_id.as_deref()==Some(chat.as_str())) {
-                            if let Some(row) = c.messages.iter_mut().find(|m| m.id == local_id) {
+                            if let Some(row) = c.messages.iter_mut().find(|m| same_message_id(&m.id, &local_id)) {
                                 row.id = real_id;
-                                row.delivery = Delivery::advance(row.delivery, Delivery::Sent);
+                                row.delivery = Delivery::advance(row.delivery, early_status);
                             }
                         }
                         changed = true;
@@ -466,10 +665,62 @@ impl ChatApp {
                         self.notify(format!("Not sent: {error}"), ctx);
                         changed = true;
                     }
-                    UiEvent::Receipt { chat, ids, read } => {
-                        if let Some(c) = self.accounts[ai].chats.iter_mut().find(|c| c.peer_id.as_deref()==Some(chat.as_str())) {
-                            let delivery = if read { Delivery::Read } else { Delivery::Delivered };
-                            changed |= mark_delivery(&mut c.messages, &ids, delivery);
+                    UiEvent::Receipt { chat, ids, read, delivered, failed, group } => {
+                        // WhatsApp can send a receipt from a linked JID that
+                        // differs from the conversation's address. Fall back to
+                        // the message id so the ticks still reach the right row.
+                        let normalized = data::normalize_jid(&chat);
+                        let target = self.accounts[ai].chats.iter().position(|c| {
+                            c.peer_id.as_deref() == Some(chat.as_str())
+                                || c.peer_id.as_deref().is_some_and(|jid| data::normalize_jid(jid) == normalized)
+                                || c.messages.iter().any(|m| ids.iter().any(|id| same_message_id(&m.id, id)))
+                        });
+                        // If a receipt beat the send confirmation, remember it
+                        // under the real id and apply it when that row appears.
+                        let unmatched: Vec<(String, Delivery)> = if (read || delivered) && !ids.is_empty() {
+                            let state = if read { Delivery::Read } else { Delivery::Delivered };
+                            ids.iter()
+                                .filter(|id| !self.accounts[ai].chats.iter().any(|c| {
+                                    c.messages.iter().any(|m| same_message_id(&m.id, id))
+                                }))
+                                .map(|id| (id.split('@').next().unwrap_or(id).to_owned(), state))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(c) = target.map(|i| &mut self.accounts[ai].chats[i]) {
+                            // A read ack also proves delivery, so advance in
+                            // order: the second grey tick shows before the
+                            // blue pair, and an older echo cannot undo it.
+                            if read {
+                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
+                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Read);
+                            } else if delivered {
+                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
+                            } else if failed {
+                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Failed);
+                            }
+                            // Some phones send a chat-level ack with no ids.
+                            // In a one-to-one chat that means every message we
+                            // sent up to now has reached the recipient; in a
+                            // group it would overstate a single person's read.
+                            if ids.is_empty() && !group && (read || delivered) {
+                                let target = if read { Delivery::Read } else { Delivery::Delivered };
+                                for message in c.messages.iter_mut().filter(|m| m.outgoing) {
+                                    let next = Delivery::advance(message.delivery, target);
+                                    if next != message.delivery {
+                                        message.delivery = next;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        for (id, state) in unmatched {
+                            let entry = self.pending_receipts.entry(id).or_insert(Delivery::Pending);
+                            *entry = Delivery::advance(*entry, state);
+                        }
+                        if self.pending_receipts.len() > 512 {
+                            self.pending_receipts.clear();
                         }
                     }
                     UiEvent::Typing { chat, active } => {
@@ -555,12 +806,11 @@ impl ChatApp {
             Pos2::new(rect.max.x, rect.min.y + header_h),
         );
         ui.painter().rect_filled(header, 0.0, p.panel);
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.min.x, header.max.y),
-                Pos2::new(rect.max.x, header.max.y),
-            ],
-            Stroke::new(1.0, p.border),
+        draw_rule(
+            ui.painter(),
+            Pos2::new(rect.min.x, header.max.y),
+            Pos2::new(rect.max.x, header.max.y),
+            p,
         );
         ui.painter().text(
             Pos2::new(rect.min.x + 26.0, rect.min.y + 22.0),
@@ -643,8 +893,7 @@ impl ChatApp {
                     self.menu_opened_this_frame = true;
                 }
                 if ui.button("Add an account").clicked() {
-                    self.settings_page = SettingsPage::Accounts;
-                    self.settings_open = true;
+                    self.open_account_settings(&ctx, false);
                 }
             });
             ui.add_space(20.0);
@@ -749,7 +998,7 @@ impl ChatApp {
             ui.add_space(8.0);
             if ui.button("Get a new code").clicked() {
                 if let Some(wa) = self.wa_accounts.get_mut(ai).and_then(|w| w.as_mut()) {
-                    wa.wa.relink(); wa.qr=None; wa.qr_texture=None; wa.status="Preparing a fresh link code…".to_owned();
+                    wa.wa.relink(); clear_qr(wa); wa.status="Preparing a fresh link code…".to_owned();
                 }
                 ctx.request_repaint();
             }
@@ -825,11 +1074,7 @@ impl ChatApp {
             return;
         }
         self.account = i;
-        self.chat = self.accounts[i]
-            .chats
-            .first()
-            .map(|c| c.name.clone())
-            .unwrap_or_default();
+        self.chat = first_chat_name(&self.accounts, i).unwrap_or_default();
         self.session_active = true;
         self.account_menu = false;
         self.focused_message = None;
@@ -893,6 +1138,53 @@ impl ChatApp {
         out
     }
 
+    /// Desktop conveniences from ZapFast/ZapZap: search, new chat, settings
+    /// and sending without moving the mouse. Ctrl means Command on a Mac.
+    fn handle_shortcuts(&mut self, ctx: &Context) {
+        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        if !ctrl {
+            return;
+        }
+        let mut use_sidebar_search = false;
+        let mut new_chat = false;
+        let mut open_settings = false;
+        let mut toggle_chat_search = false;
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::K) {
+                use_sidebar_search = true;
+            }
+            if i.key_pressed(egui::Key::F) {
+                if self.session_active && self.wa_paired(self.account) {
+                    toggle_chat_search = true;
+                } else {
+                    use_sidebar_search = true;
+                }
+            }
+            if i.key_pressed(egui::Key::N) {
+                new_chat = true;
+            }
+            if i.key_pressed(egui::Key::S) {
+                open_settings = true;
+            }
+        });
+        if use_sidebar_search {
+            self.message_search_open = false;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat_search")));
+        }
+        if toggle_chat_search {
+            self.message_search_open = !self.message_search_open;
+            if self.message_search_open {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("message_search_input")));
+            }
+        }
+        if new_chat && self.session_active {
+            self.new_chat_open = true;
+        }
+        if open_settings {
+            self.settings_open = !self.settings_open;
+        }
+    }
+
     fn dismiss_overlays(&mut self, ctx: &Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.account_menu = false;
@@ -900,6 +1192,8 @@ impl ChatApp {
             self.attach_open = false;
             self.chat_menu_open = false;
             self.settings_open = false;
+            self.emoji_open = false;
+            self.message_search_open = false;
             self.rename_account = None;
             ctx.request_repaint();
         }
@@ -949,6 +1243,8 @@ impl ChatApp {
         if body.is_empty() && kind.is_none() {
             return;
         }
+        // ZapFast's picker closes once a message is sent.
+        self.emoji_open = false;
         let ai = self.account;
         if !self.accounts[ai].kind.is_whatsapp() {
             self.notify(
@@ -1001,9 +1297,9 @@ impl ChatApp {
     fn logic(&mut self, ctx: &Context) {
         self.setup_style(ctx);
         self.dismiss_overlays(ctx);
+        self.handle_shortcuts(ctx);
         self.handle_wa_events(ctx);
         let now = ctx.input(|i| i.time);
-        self.anim_t = now;
         let animating = self
             .accounts
             .iter()
@@ -1069,12 +1365,11 @@ impl ChatApp {
                     self.draw_empty_session(ui, full, p);
                 } else {
                     ui.painter().rect_filled(left, 0.0, p.panel);
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(left.max.x, full.min.y),
-                            Pos2::new(left.max.x, full.max.y),
-                        ],
-                        Stroke::new(1.0, p.border),
+                    draw_rule(
+                        ui.painter(),
+                        Pos2::new(left.max.x, full.min.y),
+                        Pos2::new(left.max.x, full.max.y),
+                        p,
                     );
 
                     let mut left_ui = ui.new_child(
@@ -1090,7 +1385,7 @@ impl ChatApp {
                     );
                     match self.accounts[self.account].kind {
                         AccountKind::WhatsApp => {
-                            let paired = self.wa_accounts.get(self.account).and_then(|w| w.as_ref()).is_some_and(|w| w.paired);
+                            let paired = self.wa_paired(self.account);
                             if paired { self.draw_conversation(&mut right_ui, right, p); } else { self.draw_link_screen(&mut right_ui, right, p); }
                         }
                         _ => self.draw_external_screen(&mut right_ui, right, p),
@@ -1177,15 +1472,15 @@ impl ChatApp {
             if resp.clicked() {
                 match i {
                     0 => self.new_chat_open = true,
-                    1 => { self.settings_page = SettingsPage::Accounts; self.settings_open = true; }
+                    1 => self.open_account_settings(ui.ctx(), false),
                     _ => ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("chat_search"))),
                 }
             }
         }
 
-        // Scan-first privacy: an unlinked WhatsApp account gets no chat list,
-        // no names, no previews and no unread counts. Only the QR screen on the
-        // right can unlock this panel, and only after the phone scans it.
+        // Privacy while unconfirmed: an unlinked WhatsApp account gets no
+        // chat list, names, previews or unread counts. A fresh scan or a
+        // confirmed reconnect on the right unlocks this panel.
         if self.accounts[self.account].kind.is_whatsapp() && !self.wa_paired(self.account) {
             let body = Rect::from_min_max(
                 Pos2::new(rect.min.x, header.max.y),
@@ -1209,17 +1504,25 @@ impl ChatApp {
                 FontId::proportional(17.0 * self.font_scale),
                 p.text,
             );
+            let detail = self
+                .wa_accounts
+                .get(self.account)
+                .and_then(|w| w.as_ref())
+                .map(|w| one_line(&w.status))
+                .unwrap_or_else(|| "Opening WhatsApp…".to_owned());
+            let detail_font = FontId::proportional(12.5 * self.font_scale);
+            let detail = clipped_text(ui, &detail, detail_font.clone(), body.width() - 24.0);
             ui.painter().text(
                 center + Vec2::new(0.0, 34.0),
                 Align2::CENTER_CENTER,
-                "Scan the QR code to load your conversations.",
-                FontId::proportional(12.5 * self.font_scale),
+                detail,
+                detail_font,
                 p.secondary,
             );
             ui.painter().text(
                 center + Vec2::new(0.0, 58.0),
                 Align2::CENTER_CENTER,
-                "Nothing from a previous session is shown here.",
+                "Waiting for your phone to confirm this device.",
                 FontId::proportional(11.5 * self.font_scale),
                 p.dim,
             );
@@ -1511,19 +1814,25 @@ impl ChatApp {
                 let r = Rect::from_center_size(Pos2::new(*x, header.center().y), Vec2::splat(40.0));
                 if ui.interact(r, ui.id().with(("head_icon", i)), Sense::click()).clicked() {
                     if i == 0 {
-                        ui.memory_mut(|m| m.request_focus(egui::Id::new("chat_search")));
+                        self.message_search_open = !self.message_search_open;
+                        if self.message_search_open {
+                            ui.memory_mut(|m| {
+                                m.request_focus(egui::Id::new("message_search_input"))
+                            });
+                        } else {
+                            self.message_search.clear();
+                        }
                     } else {
                         self.chat_menu_open = true;
                     }
                 }
             }
         }
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.min.x, header.max.y),
-                Pos2::new(rect.max.x, header.max.y),
-            ],
-            Stroke::new(1.0, p.border),
+        draw_rule(
+            ui.painter(),
+            Pos2::new(rect.min.x, header.max.y),
+            Pos2::new(rect.max.x, header.max.y),
+            p,
         );
 
         let composer_h = 100.0;
@@ -1532,16 +1841,23 @@ impl ChatApp {
             rect.max,
         );
         ui.painter().rect_filled(composer, 0.0, p.chat);
-        ui.painter().line_segment(
-            [
-                Pos2::new(rect.min.x, composer.min.y),
-                Pos2::new(rect.max.x, composer.min.y),
-            ],
-            Stroke::new(1.0, p.border),
+        draw_rule(
+            ui.painter(),
+            Pos2::new(rect.min.x, composer.min.y),
+            Pos2::new(rect.max.x, composer.min.y),
+            p,
         );
 
+        let search_h = if self.message_search_open { 46.0 } else { 0.0 };
+        if self.message_search_open {
+            let bar = Rect::from_min_max(
+                Pos2::new(rect.min.x, header.max.y),
+                Pos2::new(rect.max.x, header.max.y + search_h),
+            );
+            self.draw_message_search(ui, bar, p);
+        }
         let chat_area = Rect::from_min_max(
-            Pos2::new(rect.min.x, header.max.y),
+            Pos2::new(rect.min.x, header.max.y + search_h),
             Pos2::new(rect.max.x, composer.min.y),
         );
         let mut area_ui = ui.new_child(
@@ -1549,9 +1865,77 @@ impl ChatApp {
                 .max_rect(chat_area)
                 .layout(Layout::top_down(Align::Min)),
         );
+        if self.wallpaper {
+            draw_doodles(area_ui.painter(), chat_area, p);
+        }
         self.draw_messages(&mut area_ui, chat_area, p);
 
         self.draw_composer(ui, composer, p);
+    }
+
+    /// A search bar for the open conversation, separate from the chat list.
+    fn draw_message_search(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
+        ui.painter().rect_filled(rect, 0.0, p.surface);
+        draw_rule(
+            ui.painter(),
+            Pos2::new(rect.min.x, rect.max.y),
+            Pos2::new(rect.max.x, rect.max.y),
+            p,
+        );
+        icon_search(
+            ui.painter(),
+            Pos2::new(rect.min.x + 26.0, rect.center().y),
+            p.dim,
+            6.0,
+        );
+        let field = Rect::from_min_max(
+            Pos2::new(rect.min.x + 44.0, rect.min.y + 5.0),
+            Pos2::new(rect.max.x - 140.0, rect.max.y - 5.0),
+        );
+        ui.put(
+            field,
+            TextEdit::singleline(&mut self.message_search)
+                .id(egui::Id::new("message_search_input"))
+                .hint_text("Find in this chat")
+                .frame(Frame::NONE)
+                .text_color(p.text),
+        );
+        let count = self
+            .chat()
+            .map(|chat| {
+                chat.messages
+                    .iter()
+                    .filter(|message| message_matches(message, &self.message_search))
+                    .count()
+            })
+            .unwrap_or(0);
+        let summary = if self.message_search.trim().is_empty() {
+            "Ctrl+F to search".to_owned()
+        } else {
+            format!("{count} found")
+        };
+        ui.painter().text(
+            Pos2::new(rect.max.x - 46.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            summary,
+            FontId::proportional(11.5 * self.font_scale),
+            p.secondary,
+        );
+        let close = Rect::from_center_size(Pos2::new(rect.max.x - 18.0, rect.center().y), Vec2::splat(26.0));
+        if ui
+            .interact(close, ui.id().with("close_message_search"), Sense::click())
+            .clicked()
+        {
+            self.message_search_open = false;
+            self.message_search.clear();
+        }
+        ui.painter().text(
+            close.center(),
+            Align2::CENTER_CENTER,
+            "x",
+            FontId::proportional(13.0),
+            p.dim,
+        );
     }
 
     fn draw_messages(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
@@ -1562,6 +1946,11 @@ impl ChatApp {
             .map(|c| c.messages.clone())
             .unwrap_or_default();
         let name = self.chat.clone();
+        let query = if self.message_search_open {
+            self.message_search.clone()
+        } else {
+            String::new()
+        };
         ScrollArea::vertical()
             .id_salt(("messages", &name))
             .stick_to_bottom(true)
@@ -1570,6 +1959,7 @@ impl ChatApp {
                 ui.add_space(18.0);
                 let now = ui.ctx().input(|i| i.time);
                 for (i, msg) in messages.iter().enumerate() {
+                    let matches_search = message_matches(msg, &query);
                     let detail = message_detail(msg);
                     // New rows ease upward into place; saved rows (born == 0)
                     // are already settled and draw normally.
@@ -1579,7 +1969,8 @@ impl ChatApp {
                     } else {
                         (1.0, 0.0)
                     };
-                    let alpha = 0.25 + 0.75 * progress;
+                    let dimmed = if matches_search { 1.0 } else { 0.42 };
+                    let alpha = (0.25 + 0.75 * progress) * dimmed;
                     let text_color = p.text.gamma_multiply(alpha);
                     // Leave room for the time and the delivery mark so the
                     // status never sits on top of the message text.
@@ -1631,7 +2022,7 @@ impl ChatApp {
                     } else {
                         p.bubble_in
                     }
-                    .gamma_multiply(0.45 + 0.55 * progress);
+                    .gamma_multiply((0.45 + 0.55 * progress) * dimmed);
                     paint.rect_filled(bubble, CornerRadius::same(11), fill);
                     if !msg.outgoing {
                         paint.add(Shape::convex_polygon(
@@ -1659,6 +2050,13 @@ impl ChatApp {
                             bubble,
                             CornerRadius::same(11),
                             Stroke::new(1.5, p.accent),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else if !query.is_empty() && matches_search {
+                        paint.rect_stroke(
+                            bubble,
+                            CornerRadius::same(11),
+                            Stroke::new(2.0, p.accent),
                             egui::StrokeKind::Outside,
                         );
                     }
@@ -1829,7 +2227,8 @@ impl ChatApp {
             )
             .clicked()
         {
-            self.draft.push_str(" :)");
+            self.emoji_open = !self.emoji_open;
+            self.emoji_query.clear();
         }
 
         let input = Rect::from_min_max(
@@ -1844,8 +2243,14 @@ impl ChatApp {
             .frame(Frame::NONE)
             .text_color(p.text);
         let response = ui.put(field, edit);
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if enter && response.has_focus() && self.enter_sends {
+        let (enter, ctrl_enter) = ui.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            (
+                i.key_pressed(egui::Key::Enter) && !ctrl,
+                i.key_pressed(egui::Key::Enter) && ctrl,
+            )
+        });
+        if response.has_focus() && ((enter && self.enter_sends) || (ctrl_enter && !self.enter_sends)) {
             self.send(None, None, ui.ctx());
         }
         let send_c = Pos2::new(rect.max.x - 42.0, cy);
@@ -1872,7 +2277,7 @@ impl ChatApp {
         ui.painter().text(
             Pos2::new(rect.min.x + 96.0, rect.min.y + 80.0),
             Align2::LEFT_CENTER,
-            "Enter sends  ·  Shift+Enter for a new line  ·  Ctrl+V pastes a picture",
+            "Enter sends  ·  Ctrl+F find in chat  ·  Ctrl+N new chat  ·  Ctrl+S settings",
             FontId::proportional(10.5 * self.font_scale),
             p.dim,
         );
@@ -1958,7 +2363,7 @@ impl ChatApp {
                 let msg = chat.messages[idx].clone();
                 let next = (self.account + 1) % self.accounts.len();
                 self.account = next;
-                self.chat = self.accounts[next].chats.first().map(|c| c.name.clone()).unwrap_or_default();
+                self.chat = first_chat_name(&self.accounts, next).unwrap_or_default();
                 let target = self.chat.clone();
                 if let Some(c) = self.chat_mut() {
                     c.messages.push(msg);
@@ -1976,6 +2381,44 @@ impl ChatApp {
 
     fn draw_popups(&mut self, ctx: &Context) {
         let p = self.p();
+        if self.emoji_open {
+            let mut open = self.emoji_open;
+            let query = self.emoji_query.trim().to_lowercase();
+            Window::new("Emoji")
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(Align2::LEFT_BOTTOM, Vec2::new(70.0, -138.0))
+                .default_size([320.0, 250.0])
+                .show(ctx, |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.emoji_query)
+                            .hint_text("Find an emoji (try smile or heart)"),
+                    );
+                    ui.add_space(4.0);
+                    if !query.is_empty()
+                        && !EMOJI.iter().any(|(_, name, words)| emoji_matches(name, words, &query))
+                    {
+                        ui.small("No emoji found. Try another word.");
+                    }
+                    ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for &(glyph, name, words) in EMOJI {
+                                if !emoji_matches(name, words, &query) {
+                                    continue;
+                                }
+                                let label = format!("{glyph} :{name}:");
+                                if ui.button(label).on_hover_text(name).clicked() {
+                                    self.draft.push_str(glyph);
+                                    self.draft.push(' ');
+                                }
+                            }
+                        });
+                    });
+                    ui.small("Clicking an emoji keeps the picker open until you send.");
+                });
+            self.emoji_open = open;
+        }
         if self.account_menu {
             let mut open = self.account_menu;
             let mut close_requested = false;
@@ -2042,9 +2485,7 @@ impl ChatApp {
                     );
                     if add_resp.clicked() {
                         close_requested = true;
-                        self.settings_page = SettingsPage::Accounts;
-                        self.settings_open = true;
-                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("new_account_name")));
+                        self.open_account_settings(ctx, true);
                     }
                     ui.add_space(6.0);
                     let (manage_rect, manage_resp) = ui.allocate_exact_size(
@@ -2061,8 +2502,7 @@ impl ChatApp {
                     );
                     if manage_resp.clicked() {
                         close_requested = true;
-                        self.settings_page = SettingsPage::Accounts;
-                        self.settings_open = true;
+                        self.open_account_settings(ctx, false);
                     }
                     let mute_label = if self.accounts[self.account].muted {
                         "Unmute this account"
@@ -2104,9 +2544,7 @@ impl ChatApp {
                 .show(ctx, |ui| {
                     if ui.button("Add another account").clicked() {
                         self.new_chat_open = false;
-                        self.settings_page = SettingsPage::Accounts;
-                        self.settings_open = true;
-                        ctx.memory_mut(|m| m.request_focus(egui::Id::new("new_account_name")));
+                        self.open_account_settings(ctx, true);
                     }
                     ui.separator();
                     let ai = self.account;
@@ -2120,8 +2558,8 @@ impl ChatApp {
                                 .unwrap_or_else(|| ("WhatsApp not available".to_owned(), false));
                             ui.label(format!("WhatsApp: {status}"));
                             if !paired {
-                                ui.label("Scan the QR code in the main window first.");
-                                ui.small("No conversations are loaded before a successful scan.");
+                                ui.label("Let the phone confirm this device in the main window first.");
+                                ui.small("Saved conversations stay hidden until then. A new link needs a QR scan.");
                                 return;
                             }
                             ui.separator();
@@ -2196,36 +2634,73 @@ impl ChatApp {
         }
         if self.chat_menu_open {
             let mut open = self.chat_menu_open;
-            Window::new("Chat")
+            let mut unread = false;
+            let mut star = false;
+            let mut save = false;
+            let mut copy = false;
+            let mut clear = false;
+            Window::new("Chat actions")
                 .open(&mut open)
                 .resizable(false)
                 .collapsible(false)
-                .title_bar(false)
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 110.0))
-                .fixed_size([210.0, 152.0])
+                .fixed_size([210.0, 236.0])
                 .show(ctx, |ui| {
                     if ui.button("Mark as unread").clicked() {
-                        if let Some(c) = self.chat_mut() {
-                            c.unread = 1;
-                        }
-                        self.persist();
+                        unread = true;
                         self.chat_menu_open = false;
                     }
-                    if ui.button("Clear chat").clicked() {
-                        if let Some(c) = self.chat_mut() {
-                            c.messages.clear();
-                        }
-                        self.persist();
+                    let star_label = if self.chat().is_some_and(|c| c.favorite) {
+                        "Remove star"
+                    } else {
+                        "Star this chat"
+                    };
+                    if ui.button(star_label).clicked() {
+                        star = true;
+                        self.chat_menu_open = false;
+                    }
+                    if ui.button("Save chat to a text file").clicked() {
+                        save = true;
                         self.chat_menu_open = false;
                     }
                     if ui.button("Copy history").clicked() {
-                        if let Some(c) = self.chat() {
-                            let text = c.messages.iter().map(|m| format!("{}: {}", if m.outgoing {"You"} else {&c.name}, m.text)).collect::<Vec<_>>().join("\n");
-                            ctx.copy_text(text);
-                        }
+                        copy = true;
+                        self.chat_menu_open = false;
+                    }
+                    if ui.button("Clear chat").clicked() {
+                        clear = true;
                         self.chat_menu_open = false;
                     }
                 });
+            if unread {
+                if let Some(c) = self.chat_mut() {
+                    c.unread = 1;
+                }
+                self.persist();
+            }
+            if star {
+                if let Some(c) = self.chat_mut() {
+                    c.favorite = !c.favorite;
+                }
+                self.persist();
+                self.notify("Chat star updated — see the Favorites filter".to_owned(), ctx);
+            }
+            if save {
+                self.save_chat(ctx, false);
+            }
+            if copy {
+                if let Some(c) = self.chat() {
+                    let text = chat_transcript(&c.name, &c.messages);
+                    ctx.copy_text(text);
+                    self.notify("Chat history copied".to_owned(), ctx);
+                }
+            }
+            if clear {
+                if let Some(c) = self.chat_mut() {
+                    c.messages.clear();
+                }
+                self.persist();
+            }
             self.chat_menu_open = open;
         }
     }
@@ -2369,6 +2844,7 @@ impl ChatApp {
                                 if ui.checkbox(&mut self.cozy, "Cozy spacing and soft buttons").clicked() {
                                     self.applied_theme = None;
                                 }
+                                ui.checkbox(&mut self.wallpaper, "Faint doodles behind chat messages");
                                 let before = self.font_scale;
                                 ui.add(
                                     egui::Slider::new(&mut self.font_scale, 0.9..=1.4).text("Text size"),
@@ -2463,7 +2939,7 @@ impl ChatApp {
                                     if unlink {
                                         if let Some(wa) = self.wa_accounts.get_mut(i).and_then(|w| w.as_mut()) {
                                             wa.wa.relink();
-                                            wa.paired = false; wa.qr = None; wa.qr_texture = None;
+                                            wa.paired = false; wa.saved_link = false; clear_qr(wa);
                                             wa.status = "Preparing a fresh link code…".to_owned();
                                         }
                                         self.accounts[i].chats.clear();
@@ -2497,7 +2973,7 @@ impl ChatApp {
                                     else if self.account == j { self.account = i; }
                                     if self.adding_whatsapp == Some(i) { self.adding_whatsapp = Some(j); }
                                     else if self.adding_whatsapp == Some(j) { self.adding_whatsapp = Some(i); }
-                                    self.chat = self.accounts.get(self.account).and_then(|a| a.chats.first()).map(|c| c.name.clone()).unwrap_or_default();
+                                    self.chat = first_chat_name(&self.accounts, self.account).unwrap_or_default();
                                     self.persist();
                                 }
                                 if let Some(i) = remove_idx {
@@ -2506,7 +2982,7 @@ impl ChatApp {
                                     if self.rename_account == Some(i) { self.rename_account = None; }
                                     if self.adding_whatsapp == Some(i) { self.adding_whatsapp = None; }
                                     if self.account >= self.accounts.len() { self.account = self.accounts.len().saturating_sub(1); }
-                                    self.chat = self.accounts.get(self.account).and_then(|a| a.chats.first()).map(|c| c.name.clone()).unwrap_or_default();
+                                    self.chat = first_chat_name(&self.accounts, self.account).unwrap_or_default();
                                     self.persist();
                                 }
                                 if let Some(i) = self.rename_account {
@@ -2607,6 +3083,9 @@ impl ChatApp {
                                 ui.checkbox(&mut self.enter_sends, "Enter sends a message");
                                 ui.checkbox(&mut self.hide_previews, "Hide message previews");
                                 ui.label("Click a message to reply, react, copy, forward or delete it.");
+                                ui.separator();
+                                ui.label("Your outgoing messages show: clock = sending, one check = sent, two grey checks = delivered, two blue checks = read, red ! = not sent.");
+                                ui.small("Select a sent message to see its status in words.");
                             }
                             SettingsPage::Privacy => {
                                 ui.checkbox(&mut self.app_lock, "Lock the window");
@@ -2615,8 +3094,21 @@ impl ChatApp {
                                 }
                                 ui.label("Unlock code: 1234");
                                 ui.separator();
-                                ui.label("Every launch needs a fresh QR scan.");
-                                ui.small("Saved chats and device links are cleared at startup, so nothing is loaded before you scan.");
+                                ui.label("Your saved link reconnects on launch, but chats stay hidden until the phone confirms this device.");
+                                ui.small("A new device still needs a QR scan. You can hide chats again at any time.");
+                                let can_lock = self.accounts.get(self.account).is_some_and(|a| a.kind.is_whatsapp())
+                                    && self.wa_paired(self.account);
+                                if can_lock && ui.button("Lock chats now").clicked() {
+                                    if let Some(wa) = self.wa_accounts.get_mut(self.account).and_then(|w| w.as_mut()) {
+                                        wa.paired = false;
+                                        clear_qr(wa);
+                                        wa.status = "Chats locked — waiting for your phone".to_owned();
+                                        wa.wa.reconnect();
+                                    }
+                                    self.chat.clear();
+                                    self.typing = None;
+                                    self.notify("Chats locked until your phone confirms this device".to_owned(), ctx);
+                                }
                             }
                             SettingsPage::Notifications => {
                                 ui.checkbox(&mut self.notifications, "Show in-app notifications");
@@ -2626,22 +3118,31 @@ impl ChatApp {
                             SettingsPage::Advanced => {
                                 ui.label("This is a native WhatsApp companion: it talks to your phone through the WhatsApp Web protocol, with no browser engine.");
                                 ui.label("Text messages are supported. Media, calls and reactions are not implemented in this build.");
-                                if ui.button("Copy all chat histories").clicked() {
-                                    let mut all = String::new();
-                                    for account in &self.accounts {
-                                        for c in &account.chats {
-                                            for m in &c.messages {
-                                                all.push_str(&format!("{} / {}: {}\n", account.name, c.name, m.text));
-                                            }
-                                        }
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy all chat histories").clicked() {
+                                        ctx.copy_text(self.all_chat_transcripts());
                                     }
-                                    ctx.copy_text(all);
-                                }
+                                    if ui.button("Save all to text files").clicked() {
+                                        self.save_chat(ctx, true);
+                                    }
+                                });
+                                ui.separator();
+                                ui.label("Keyboard shortcuts");
+                                ui.small("Ctrl+K — focus chat search (Command on a Mac)");
+                                ui.small("Ctrl+F — find in this chat, or search chats before linking");
+                                ui.small("Ctrl+N — start a new chat");
+                                ui.small("Ctrl+S — open or close Settings");
+                                ui.small("Enter — send; Shift+Enter — new line (or Ctrl+Enter when Enter sends is off)");
+                                ui.small("Escape — close a window, picker or search bar");
                             }
                         }
                     });
                 });
             });
+        // Settings apply immediately and are remembered on close, like ZapFast.
+        if self.settings_open && !open {
+            self.persist();
+        }
         self.settings_open = open;
     }
 
@@ -2697,13 +3198,37 @@ impl ChatApp {
     }
 }
 
+/// A one-pixel border between panels, drawn the same way everywhere.
+fn draw_rule(p: &egui::Painter, from: Pos2, to: Pos2, palette: Palette) {
+    p.line_segment([from, to], Stroke::new(1.0, palette.border));
+}
+
+/// Drop a stale QR image whenever a link state changes.
+fn clear_qr(wa: &mut WaAccount) {
+    wa.qr = None;
+    wa.qr_texture = None;
+}
+
+/// The first conversation title of an account, when it has any chats.
+fn first_chat_name(accounts: &[Account], account: usize) -> Option<String> {
+    accounts
+        .get(account)
+        .and_then(|a| a.chats.first())
+        .map(|c| c.name.clone())
+}
+
+/// Emoji search words, shared by the empty-state hint and the picker rows.
+fn emoji_matches(name: &str, words: &str, query: &str) -> bool {
+    query.is_empty() || format!("{name} {words}").contains(query)
+}
+
 /// Horizontal room beside the timestamp for an outgoing message's status.
 fn status_width(delivery: Delivery, scale: f32) -> f32 {
     match delivery {
-        Delivery::Pending => 18.0 * scale,
-        Delivery::Sent => 13.0 * scale,
-        Delivery::Delivered | Delivery::Read => 22.0 * scale,
-        Delivery::Failed => 14.0 * scale,
+        Delivery::Pending => 21.0 * scale,
+        Delivery::Sent => 17.0 * scale,
+        Delivery::Delivered | Delivery::Read => 29.0 * scale,
+        Delivery::Failed => 17.0 * scale,
     }
 }
 
@@ -2714,18 +3239,19 @@ fn draw_check(
     color: Color32,
     scale: f32,
 ) {
-    let stroke = Stroke::new(1.6 * scale, color);
+    // Drawn rather than typed so the marks stay clear at every font scale.
+    let stroke = Stroke::new(2.0 * scale, color);
     painter.line_segment(
         [
-            center + Vec2::new(offset - 4.0 * scale, 0.4 * scale),
-            center + Vec2::new(offset - 1.0 * scale, 3.2 * scale),
+            center + Vec2::new(offset - 5.2 * scale, 0.4 * scale),
+            center + Vec2::new(offset - 1.4 * scale, 4.0 * scale),
         ],
         stroke,
     );
     painter.line_segment(
         [
-            center + Vec2::new(offset - 1.0 * scale, 3.2 * scale),
-            center + Vec2::new(offset + 4.4 * scale, -3.4 * scale),
+            center + Vec2::new(offset - 1.4 * scale, 4.0 * scale),
+            center + Vec2::new(offset + 5.4 * scale, -4.2 * scale),
         ],
         stroke,
     );
@@ -2746,21 +3272,23 @@ fn draw_status_mark(
     };
     match delivery {
         Delivery::Pending => {
-            painter.circle_stroke(center, 5.0 * scale, Stroke::new(1.4 * scale, color));
-            let stroke = Stroke::new(1.4 * scale, color);
-            painter.line_segment([center, center + Vec2::new(0.0, -3.0 * scale)], stroke);
+            painter.circle_stroke(center, 6.0 * scale, Stroke::new(1.6 * scale, color));
+            let stroke = Stroke::new(1.6 * scale, color);
+            painter.line_segment([center, center + Vec2::new(0.0, -3.6 * scale)], stroke);
             painter.line_segment(
-                [center, center + Vec2::new(2.7 * scale, 1.4 * scale)],
+                [center, center + Vec2::new(3.2 * scale, 1.6 * scale)],
                 stroke,
             );
         }
         Delivery::Sent => draw_check(painter, center, 0.0, color, scale),
         Delivery::Delivered | Delivery::Read => {
-            draw_check(painter, center, -3.2 * scale, color, scale);
-            draw_check(painter, center, 3.2 * scale, color, scale);
+            // Two separate checks, not one wider glyph, so "received" is
+            // unmistakable; read uses the same pair in blue.
+            draw_check(painter, center, -4.2 * scale, color, scale);
+            draw_check(painter, center, 4.2 * scale, color, scale);
         }
         Delivery::Failed => {
-            painter.circle_stroke(center, 5.5 * scale, Stroke::new(1.4 * scale, color));
+            painter.circle_stroke(center, 6.5 * scale, Stroke::new(1.6 * scale, color));
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -2808,8 +3336,6 @@ fn message_detail(msg: &Message) -> Detail {
     }
 }
 
-
-
 fn chrono_like_time() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2830,6 +3356,65 @@ fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
             .rect
             .width()
     })
+}
+
+/// Faint chat wallpaper shapes, kept neutral so every theme stays readable.
+fn draw_doodles(painter: &egui::Painter, rect: Rect, p: Palette) {
+    let ink = p.dim.gamma_multiply(0.16);
+    let cell = 78.0;
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for row in 0..rows {
+        for col in 0..cols {
+            let index = (row * 7 + col * 13).unsigned_abs() as usize;
+            let center = rect.min
+                + Vec2::new(
+                    col as f32 * cell + cell * 0.5 + (row % 2) as f32 * cell * 0.5,
+                    row as f32 * cell + cell * 0.6,
+                );
+            if !rect.contains(center) {
+                continue;
+            }
+            match index % 5 {
+                0 => {
+                    painter.circle_stroke(center, 4.0, Stroke::new(1.2, ink));
+                }
+                1 => {
+                    painter.line_segment(
+                        [center - Vec2::new(4.0, 0.0), center + Vec2::new(4.0, 0.0)],
+                        Stroke::new(1.2, ink),
+                    );
+                    painter.line_segment(
+                        [center - Vec2::new(0.0, 4.0), center + Vec2::new(0.0, 4.0)],
+                        Stroke::new(1.2, ink),
+                    );
+                }
+                2 => {
+                    let top = center - Vec2::new(0.0, 5.0);
+                    let right = center + Vec2::new(5.0, 0.0);
+                    let bottom = center + Vec2::new(0.0, 5.0);
+                    let left = center - Vec2::new(5.0, 0.0);
+                    painter.line_segment([top, right], Stroke::new(1.2, ink));
+                    painter.line_segment([right, bottom], Stroke::new(1.2, ink));
+                    painter.line_segment([bottom, left], Stroke::new(1.2, ink));
+                    painter.line_segment([left, top], Stroke::new(1.2, ink));
+                }
+                3 => {
+                    painter.circle_filled(center, 1.8, ink);
+                }
+                _ => {
+                    painter.line_segment(
+                        [center - Vec2::new(3.0, 3.0), center + Vec2::new(3.0, 3.0)],
+                        Stroke::new(1.2, ink),
+                    );
+                    painter.line_segment(
+                        [center - Vec2::new(3.0, -3.0), center + Vec2::new(3.0, -3.0)],
+                        Stroke::new(1.2, ink),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// WhatsApp previews often contain several lines. A one-line row must show

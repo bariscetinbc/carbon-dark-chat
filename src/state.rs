@@ -8,7 +8,6 @@ use std::path::PathBuf;
 pub struct SavedState {
     pub accounts: Vec<Account>,
     pub display_name: String,
-    pub device_id: String,
 }
 
 /// Where this copy of the app keeps its settings. Chosen at runtime so a
@@ -88,9 +87,11 @@ fn parse_flag(value: Option<&&str>) -> bool {
     value.is_some_and(|v| *v == "1")
 }
 
-pub fn serialize(accounts: &[Account], display_name: &str, device_id: &str) -> String {
+pub fn serialize(accounts: &[Account], display_name: &str) -> String {
     let mut out = String::new();
-    out.push_str(&format!("S2\t{}\t{}\n", esc(display_name), esc(device_id)));
+    // The second header column and the fourth account column are kept for older
+    // readers; this app no longer uses either value.
+    out.push_str(&format!("S2\t{}\twhatsapp\n", esc(display_name)));
     for account in accounts {
         out.push_str(&format!(
             "A2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -98,7 +99,7 @@ pub fn serialize(accounts: &[Account], display_name: &str, device_id: &str) -> S
             esc(&account.name),
             esc(&account.initials),
             hex(account.avatar),
-            account.selected,
+            0,
             esc(&account.service_id),
             flag(account.muted),
             flag(account.is_default),
@@ -134,8 +135,11 @@ pub fn serialize(accounts: &[Account], display_name: &str, device_id: &str) -> S
                         ("L", format!("\t{}\t{}", esc(title), esc(subtitle)))
                     }
                 };
+                // M3 adds the real timestamp after the attachment fields, so
+                // chat order and receipt matching survive a restart. Older M2
+                // lines are still read with a zero timestamp.
                 out.push_str(&format!(
-                    "M2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "M3\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     flag(msg.outgoing),
                     esc(&msg.text),
                     esc(&msg.time),
@@ -144,7 +148,8 @@ pub fn serialize(accounts: &[Account], display_name: &str, device_id: &str) -> S
                     esc(msg.reply.as_deref().unwrap_or("")),
                     esc(&msg.id),
                     kind,
-                    extra
+                    extra,
+                    msg.timestamp
                 ));
             }
         }
@@ -152,8 +157,8 @@ pub fn serialize(accounts: &[Account], display_name: &str, device_id: &str) -> S
     out
 }
 
-pub fn save(accounts: &[Account], display_name: &str, device_id: &str) {
-    let out = serialize(accounts, display_name, device_id);
+pub fn save(accounts: &[Account], display_name: &str) {
+    let out = serialize(accounts, display_name);
     let path = file_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -169,7 +174,6 @@ pub fn parse(text: &str) -> Option<SavedState> {
         return None;
     }
     let display_name = unesc(fields[1]);
-    let device_id = unesc(fields[2]);
     let mut accounts: Vec<Account> = Vec::new();
 
     for line in lines {
@@ -185,7 +189,6 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 name: name.clone(),
                 initials: unesc(f[2]),
                 avatar: color(f[3]),
-                selected: f[4].parse().unwrap_or(0),
                 chats: Vec::new(),
                 service_id: unesc(f[5]),
                 muted: parse_flag(f.get(6)),
@@ -203,7 +206,6 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 name: name.clone(),
                 initials: unesc(f[1]),
                 avatar: color(f[2]),
-                selected: f[3].parse().unwrap_or(0),
                 chats: Vec::new(),
                 service_id: format!("whatsapp-{}", accounts.len()),
                 muted: false,
@@ -243,10 +245,11 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 peer_id: if peer.is_empty() { None } else { Some(peer) },
                 messages: Vec::new(),
             });
-        } else if line.starts_with("M2\t") || line.starts_with("M\t") {
-            let modern = line.starts_with("M2\t");
+        } else if line.starts_with("M3\t") || line.starts_with("M2\t") || line.starts_with("M\t") {
+            let modern = line.starts_with("M3\t") || line.starts_with("M2\t");
+            let with_time = line.starts_with("M3\t");
             let rest = line
-                .strip_prefix(if modern { "M2\t" } else { "M\t" })
+                .strip_prefix(if with_time { "M3\t" } else if modern { "M2\t" } else { "M\t" })
                 .unwrap_or("");
             let f: Vec<&str> = rest.split('\t').collect();
             let minimum = if modern { 9 } else { 8 };
@@ -286,7 +289,11 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 outgoing: parse_flag(f.get(0)),
                 text: unesc(f[1]),
                 time: unesc(f[2]),
-                timestamp: 0,
+                timestamp: if with_time {
+                    f.last().and_then(|v| v.parse().ok()).unwrap_or(0)
+                } else {
+                    0
+                },
                 delivery: if modern {
                     Delivery::from_code(f[3].parse().unwrap_or(2))
                 } else if parse_flag(f.get(3)) {
@@ -324,7 +331,6 @@ pub fn parse(text: &str) -> Option<SavedState> {
     Some(SavedState {
         accounts,
         display_name,
-        device_id,
     })
 }
 
@@ -337,7 +343,7 @@ pub fn load() -> Option<SavedState> {
         .join("data")
         .join("chat-history.txt");
     let saved = parse(&fs::read_to_string(legacy).ok()?)?;
-    save(&saved.accounts, &saved.display_name, &saved.device_id);
+    save(&saved.accounts, &saved.display_name);
     Some(saved)
 }
 
@@ -354,7 +360,7 @@ mod tests {
         );
         assert!(!account.is_default);
         account.is_default = true; // a quick pick, not an active session
-        let text = serialize(&[account], "You", "device");
+        let text = serialize(&[account], "You");
         let loaded = parse(&text).expect("saved state should parse");
         assert_eq!(loaded.accounts.len(), 1);
         // The flag survives as a shortcut, but nothing here activates it.
@@ -369,7 +375,7 @@ mod tests {
             "905337248863@s.whatsapp.net".to_owned(),
             "Ada Lovelace".to_owned(),
         );
-        let text = serialize(&[account], "You", "whatsapp");
+        let text = serialize(&[account], "You");
         let loaded = parse(&text).expect("saved state should parse");
         assert_eq!(
             loaded.accounts[0]
@@ -378,5 +384,44 @@ mod tests {
                 .map(String::as_str),
             Some("Ada Lovelace")
         );
+    }
+
+    #[test]
+    fn message_status_and_time_survive_save_and_load() {
+        let mut account = crate::data::empty_whatsapp_account(0);
+        let mut chat = Chat::whatsapp("Ada", "905337248863@s.whatsapp.net");
+        let mut message = Message::text(" hello ", "10:20 AM", true);
+        message.id = "abc123".to_owned();
+        message.timestamp = 1_732_891_200;
+        message.delivery = Delivery::Read;
+        chat.messages.push(message);
+        account.chats.push(chat);
+
+        let loaded = parse(&serialize(&[account], "You")).expect("saved state should parse");
+        let row = &loaded.accounts[0].chats[0].messages[0];
+        assert_eq!(row.timestamp, 1_732_891_200);
+        assert_eq!(row.delivery, Delivery::Read);
+        assert_eq!(row.id, "abc123");
+    }
+
+    #[test]
+    fn attachment_messages_keep_their_saved_time() {
+        use crate::data::MessageKind;
+
+        let mut account = crate::data::empty_whatsapp_account(0);
+        let mut chat = Chat::whatsapp("Ada", "905337248863@s.whatsapp.net");
+        let mut message = Message::text("notes.pdf", "11:05 AM", true);
+        message.kind = MessageKind::File {
+            name: "notes.pdf".to_owned(),
+            meta: "2 pages".to_owned(),
+        };
+        message.timestamp = 1_732_895_600;
+        chat.messages.push(message);
+        account.chats.push(chat);
+
+        let loaded = parse(&serialize(&[account], "You")).expect("saved state should parse");
+        let row = &loaded.accounts[0].chats[0].messages[0];
+        assert_eq!(row.timestamp, 1_732_895_600);
+        assert!(matches!(row.kind, MessageKind::File { .. }));
     }
 }

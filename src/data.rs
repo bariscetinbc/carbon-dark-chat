@@ -172,11 +172,26 @@ pub fn merge_message(messages: &mut Vec<Message>, incoming: Message) -> bool {
     true
 }
 
+/// WhatsApp can attach a participant address to a message id in a receipt.
+/// Comparing the id part keeps a status update tied to the right bubble.
+pub fn same_message_id(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    fn id_part(value: &str) -> &str {
+        value.split('@').next().unwrap_or(value)
+    }
+    id_part(left) == id_part(right)
+}
+
 /// Apply a delivery receipt or the confirmed send id to a conversation.
 pub fn mark_delivery(messages: &mut [Message], ids: &[String], delivery: Delivery) -> bool {
     let mut changed = false;
     for message in messages.iter_mut() {
-        if ids.iter().any(|id| message.id == *id) {
+        if ids.iter().any(|id| same_message_id(&message.id, id)) {
             let next = Delivery::advance(message.delivery, delivery);
             if next != message.delivery {
                 message.delivery = next;
@@ -185,6 +200,68 @@ pub fn mark_delivery(messages: &mut [Message], ids: &[String], delivery: Deliver
         }
     }
     changed
+}
+
+/// Case-insensitive search across a message's text, quote, reaction and any
+/// attachment label, matching ZapFast's in-chat search behaviour.
+pub fn message_matches(message: &Message, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {}",
+        message.text,
+        message.reply.as_deref().unwrap_or(""),
+        message.reaction.as_deref().unwrap_or(""),
+        match &message.kind {
+            MessageKind::Text => "",
+            MessageKind::File { name, .. } => name,
+            MessageKind::Voice { .. } => "voice message",
+            MessageKind::Image { caption } => caption,
+            MessageKind::Link { title, .. } => title,
+        }
+    )
+    .to_lowercase();
+    haystack.contains(&needle)
+}
+
+/// A readable, portable file name for a saved chat transcript.
+pub fn safe_file_part(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if out.len() < 48 {
+                out.push(ch);
+            }
+        } else if ch.is_whitespace() && out.len() < 48 {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "chat".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Plain text export of one locally stored conversation.
+pub fn chat_transcript(name: &str, messages: &[Message]) -> String {
+    let mut out = format!("Carbon chat: {name}\n");
+    for message in messages {
+        let who = if message.outgoing { "You" } else { name };
+        let status = if message.outgoing && message.delivery != Delivery::Delivered {
+            format!(" ({})", message.delivery.label())
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "[{}] {}: {}{}\n",
+            message.time, who, message.text, status
+        ));
+    }
+    out
 }
 
 #[derive(Clone)]
@@ -418,7 +495,6 @@ pub struct Account {
     pub initials: String,
     pub avatar: Color32,
     pub chats: Vec<Chat>,
-    pub selected: usize,
     /// For WhatsApp: store/db id. For Teams: URL.
     pub service_id: String,
     /// Per-account options: silence its notifications and open it at startup.
@@ -467,7 +543,6 @@ pub fn empty_whatsapp_account(id: usize) -> Account {
         avatar: c(0x0d_8a_72),
         name,
         chats: Vec::new(),
-        selected: 0,
         service_id: format!("whatsapp-{id}"),
         muted: false,
         // A new account never becomes an active session by itself.
@@ -489,7 +564,6 @@ pub fn external_account(kind: AccountKind, id: usize, url: &str) -> Account {
         avatar: c(kind.color()),
         name,
         chats: Vec::new(),
-        selected: 0,
         service_id: if url.trim().is_empty() {
             kind.default_url().to_owned()
         } else {
@@ -501,13 +575,37 @@ pub fn external_account(kind: AccountKind, id: usize, url: &str) -> Account {
     }
 }
 
-pub fn empty_account() -> Account {
-    empty_whatsapp_account(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_chat_search_finds_text_quotes_and_reactions() {
+        let mut message = msg("a", "Meeting at noon", false, 100);
+        assert!(message_matches(&message, "MEETING"));
+        assert!(!message_matches(&message, "pizza"));
+        assert!(message_matches(&message, "   "));
+        message.reply = Some("Original plan".to_owned());
+        message.reaction = Some("👍".to_owned());
+        assert!(message_matches(&message, "original"));
+        assert!(message_matches(&message, "👍"));
+    }
+
+    #[test]
+    fn exported_transcript_has_sender_and_status() {
+        let mut message = msg("a", "Hello", true, 100);
+        message.time = "12:30".to_owned();
+        message.delivery = Delivery::Read;
+        let text = chat_transcript("Ada", &[message]);
+        assert!(text.contains("Carbon chat: Ada"));
+        assert!(text.contains("[12:30] You: Hello (Read)"));
+    }
+
+    #[test]
+    fn file_names_stay_portable() {
+        assert_eq!(safe_file_part("Ada Lovelace/Design"), "Ada_LovelaceDesign");
+        assert_eq!(safe_file_part("///"), "chat");
+    }
 
     #[test]
     fn saved_contact_name_beats_a_numeric_conversation_name() {
@@ -573,10 +671,40 @@ mod tests {
     }
 
     #[test]
+    fn receipt_with_participant_suffix_still_updates_the_status() {
+        let mut messages = vec![msg("abc123", "one", true, 100)];
+        messages[0].delivery = Delivery::Sent;
+        assert!(mark_delivery(
+            &mut messages,
+            &["abc123@s.whatsapp.net".to_owned()],
+            Delivery::Delivered
+        ));
+        assert_eq!(messages[0].delivery, Delivery::Delivered);
+        assert!(!same_message_id("abc123", "another-id"));
+    }
+
+    #[test]
     fn a_late_echo_never_erases_read_status() {
         let mut messages = vec![msg("a", "one", true, 100)];
         messages[0].delivery = Delivery::Read;
         assert!(!merge_message(&mut messages, msg("a", "one", true, 100)));
+        assert_eq!(messages[0].delivery, Delivery::Read);
+        assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
+        assert_eq!(messages[0].delivery, Delivery::Read);
+    }
+
+    #[test]
+    fn delivery_moves_from_one_tick_to_two_grey_to_two_blue() {
+        let mut messages = vec![msg("a", "one", true, 100)];
+        messages[0].delivery = Delivery::Pending;
+        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Sent));
+        assert_eq!(messages[0].delivery, Delivery::Sent);
+        // A repeated "sent" ack must not grant the second tick.
+        assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Sent));
+        assert_eq!(messages[0].delivery, Delivery::Sent);
+        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
+        assert_eq!(messages[0].delivery, Delivery::Delivered);
+        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Read));
         assert_eq!(messages[0].delivery, Delivery::Read);
         assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
         assert_eq!(messages[0].delivery, Delivery::Read);

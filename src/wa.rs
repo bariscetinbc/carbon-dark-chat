@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::types::presence::ReceiptType;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::ChatActivity;
 
@@ -20,7 +21,6 @@ pub struct WaMessage {
     pub text: String,
     pub time: String,
     pub timestamp: i64,
-    pub sender: String,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,11 @@ pub struct WaChat {
 pub enum UiEvent {
     Qr(String),
     Status(String),
+    /// A fresh scan completed and the phone accepted this companion.
     Paired,
+    /// A previously linked device reconnected on its own. The phone has
+    /// confirmed the link again, so this may unlock saved conversations.
+    Reconnected,
     Unlinked,
     QrExpired,
     Chats(Vec<WaChat>),
@@ -59,7 +63,14 @@ pub enum UiEvent {
     Receipt {
         chat: String,
         ids: Vec<String>,
+        /// The recipient read the message: two blue ticks.
         read: bool,
+        /// The recipient's device received it: two grey ticks.
+        delivered: bool,
+        /// The server refused it: red failure mark.
+        failed: bool,
+        /// Group receipts describe one participant, not every recipient.
+        group: bool,
     },
     Typing {
         chat: String,
@@ -136,6 +147,12 @@ impl WhatsApp {
         let _ = self.control.send(SessionCommand { clear_store: true });
     }
 
+    /// Restart the session with the same saved link, so the phone confirms it
+    /// again without deleting anything.
+    pub fn reconnect(&self) {
+        let _ = self.control.send(SessionCommand { clear_store: false });
+    }
+
     /// Send a plain text message to a real WhatsApp chat. `local_id` comes
     /// from the UI so the echoed message and the phone's receipt refer to the
     /// same row even when identical texts arrive within one minute.
@@ -204,6 +221,10 @@ async fn run_sessions(
         let session_control = control_tx.clone();
         let bot = match Bot::builder()
             .with_backend(store)
+            // WhatsApp shows the companion's `os` string in Linked Devices on
+            // the phone. The SDK defaults it to "rust"; use our own name so
+            // the phone says Carbon instead.
+            .with_device_props(carbon_device_props())
             .on_event(move |event, _client| {
                 let reporter = reporter.clone();
                 let control = session_control.clone();
@@ -256,11 +277,20 @@ async fn run_sessions(
     }
 }
 
-pub fn remove_store_files(path: &Path) {
+fn remove_store_files(path: &Path) {
     let base = path.to_string_lossy();
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{base}{suffix}"));
     }
+}
+
+/// The name WhatsApp shows for this companion in the phone's Linked Devices
+/// list. The SDK's default is "rust", which is what the phone reported.
+fn carbon_device_props() -> DevicePropsOverride {
+    // Keep the SDK's platform type and sync settings: only the visible name
+    // changes, so we do not impersonate a specific browser or ask for a
+    // different history backfill.
+    DevicePropsOverride::new().with_os("Carbon")
 }
 
 fn translate(
@@ -280,11 +310,12 @@ fn translate(
             let _ = ui.send(UiEvent::Paired);
             let _ = ui.send(UiEvent::Status("Linked. Loading your chats…".to_owned()));
         }
-        // Scan-first: a saved companion link must never unlock chat content on
-        // its own. Only PairSuccess (a real scan) sends UiEvent::Paired; a
-        // reconnect just reports status until that scan has happened.
+        // A saved link still needs the phone to confirm it. Connected means
+        // the phone accepted this companion again, so the UI may unlock the
+        // conversations it already saved; a QR is only needed for a new link.
         Event::Connected(_) => {
-            let _ = ui.send(UiEvent::Status("Connected".to_owned()));
+            let _ = ui.send(UiEvent::Reconnected);
+            let _ = ui.send(UiEvent::Status("Connected to your phone".to_owned()));
         }
         Event::PairingQrCodesExhausted(_) => {
             let _ = ui.send(UiEvent::QrExpired);
@@ -312,10 +343,7 @@ fn translate(
                     &sender_jid,
                 );
                 if !item.info.source.is_from_me && !item.info.push_name.is_empty() {
-                    let _ = ui.send(UiEvent::ContactName {
-                        jid: sender_jid,
-                        name: item.info.push_name.to_string(),
-                    });
+                    send_contact_name(ui, &sender_jid, &item.info.push_name);
                 }
                 let chat_name = if item.info.source.is_group {
                     None
@@ -331,7 +359,6 @@ fn translate(
                     text: text.to_owned(),
                     time: clock(stamp),
                     timestamp: stamp,
-                    sender: sender.clone(),
                 };
                 let _ = ui.send(UiEvent::Message {
                     chat: chat.clone(),
@@ -383,10 +410,7 @@ fn translate(
                 }
             }
             for (jid, name) in &names {
-                let _ = ui.send(UiEvent::ContactName {
-                    jid: jid.clone(),
-                    name: name.clone(),
-                });
+                send_contact_name(ui, jid, name);
             }
             let mut chats = Vec::new();
             for conv in &history.conversations {
@@ -424,10 +448,7 @@ fn translate(
                             if let Some(push) = wrapped.push_name.as_deref() {
                                 let trimmed = push.trim();
                                 if !trimmed.is_empty() {
-                                    let _ = ui.send(UiEvent::ContactName {
-                                        jid: sender_jid.clone(),
-                                        name: trimmed.to_owned(),
-                                    });
+                                    send_contact_name(ui, &sender_jid, trimmed);
                                 }
                             }
                         }
@@ -441,14 +462,6 @@ fn translate(
                             text: text.to_owned(),
                             time: clock(stamp),
                             timestamp: stamp,
-                            sender: if outgoing {
-                                "You".to_owned()
-                            } else {
-                                wrapped
-                                    .push_name
-                                    .clone()
-                                    .unwrap_or_else(|| friendly_name(&conv.id))
-                            },
                         })
                     })
                     .collect();
@@ -470,8 +483,12 @@ fn translate(
                 receipt.r#type,
                 ReceiptType::Read | ReceiptType::ReadSelf | ReceiptType::Played | ReceiptType::PlayedSelf
             );
-            let delivered = matches!(receipt.r#type, ReceiptType::Delivered | ReceiptType::Sent);
-            if !read && !delivered {
+            // `Sent` means "sent but NOT delivered" in this library: it must
+            // keep the single tick. Only a real delivery ack earns the second
+            // grey tick; a read ack earns the blue pair.
+            let delivered = matches!(receipt.r#type, ReceiptType::Delivered);
+            let failed = matches!(receipt.r#type, ReceiptType::ServerError);
+            if !read && !delivered && !failed {
                 return;
             }
             let ids = receipt
@@ -483,6 +500,9 @@ fn translate(
                 chat: receipt.source.chat.to_string(),
                 ids,
                 read,
+                delivered,
+                failed,
+                group: receipt.source.is_group,
             });
         }
         Event::ChatPresence(presence) => {
@@ -507,10 +527,7 @@ fn translate(
                     .as_deref()
                     .filter(|s| !s.trim().is_empty()));
             if let Some(name) = name {
-                let _ = ui.send(UiEvent::ContactName {
-                    jid: update.jid.to_string(),
-                    name: name.to_owned(),
-                });
+                send_contact_name(ui, &update.jid.to_string(), name);
             }
         }
         Event::ContactUpdated(updated) => {
@@ -522,6 +539,13 @@ fn translate(
         }
         _ => {}
     }
+}
+
+fn send_contact_name(ui: &UnboundedSender<UiEvent>, jid: &str, name: &str) {
+    let _ = ui.send(UiEvent::ContactName {
+        jid: jid.to_owned(),
+        name: name.to_owned(),
+    });
 }
 
 fn friendly_name(jid: &str) -> String {
@@ -536,4 +560,16 @@ fn clock(secs: i64) -> String {
     let suffix = if hour >= 12 { "PM" } else { "AM" };
     let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     format!("{h12}:{minute:02} {suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_device_name_is_carbon() {
+        let props = carbon_device_props();
+        assert_eq!(props.os.as_deref(), Some("Carbon"));
+        assert!(props.platform_type.is_none());
+    }
 }

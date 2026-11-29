@@ -23,7 +23,7 @@ pub struct Palette {
     pub on_accent: Color32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeChoice {
     Amoled,
     Darker,
@@ -33,6 +33,27 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
+    /// Stable number for the preferences file; adding a theme appends a value.
+    pub fn code(self) -> u8 {
+        match self {
+            ThemeChoice::Amoled => 0,
+            ThemeChoice::Darker => 1,
+            ThemeChoice::Dark => 2,
+            ThemeChoice::Slate => 3,
+            ThemeChoice::Light => 4,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Darker,
+            2 => Self::Dark,
+            3 => Self::Slate,
+            4 => Self::Light,
+            _ => Self::Amoled,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ThemeChoice::Amoled => "AMOLED black",

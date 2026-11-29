@@ -2,7 +2,9 @@
 
 A dark desktop messaging companion built with Rust and `eframe`/`egui`.
 
-Carbon opens on an empty session. You link a phone by scanning the QR code, and nothing from your chats is shown until that scan succeeds. Saved accounts stay in the switcher, but they are not opened automatically.
+Carbon opens on an empty session. Saved accounts stay in the switcher, but they are not opened automatically. When you open a saved WhatsApp account, its link reconnects in the background; chat content stays hidden until the phone confirms that device. A new device still needs a QR scan.
+
+When you link, your phone's Linked Devices list shows **Carbon**. If an older link still says "rust", unlink that device on the phone and scan the new code again.
 
 ## Downloads
 
@@ -22,7 +24,10 @@ To make a new release, push a tag starting with `v` (for example `v0.1.0`). GitH
 - QR linking with a real companion connection and text messages sent back to the phone
 - Several saved accounts, an account switcher, search and chat filters
 - Message delivery marks, replies, reactions, copy, forward and delete
-- Settings for appearance and accounts; other messaging services open in their own app or web window
+- A searchable emoji picker that stays open while you choose, and faint chat wallpaper doodles
+- Find in the open chat (`Ctrl+F`), chat search (`Ctrl+K`), new chat (`Ctrl+N`) and Settings (`Ctrl+S`) shortcuts
+- Star a chat for the Favorites filter, copy its history or save it as a text file
+- Display and chat choices remembered between launches; other messaging services open in their own app or web window
 - A `--screenshot <file.png>` option that draws 120 frames, saves the window and exits
 
 ## Build and run
@@ -42,7 +47,7 @@ On Windows the capture window is also placed behind other windows. On macOS and 
 
 ## Privacy
 
-At startup Carbon clears its stored companion links and local chat history. Chats, contact names and previews are ignored until a QR scan succeeds; a reconnect by itself never unlocks them. Local state lives in your user data folder (`~/.local/share/carbon` on Linux, `%APPDATA%\carbon` on Windows and `~/Library/Application Support/carbon` on macOS), never in the folder the app was built in.
+Carbon keeps a saved companion link so it can reconnect after a restart. Chat content still stays hidden until the phone confirms that link, either by reconnecting or by a fresh QR scan for a new device. The Privacy settings can hide chats again at any time. Local state lives in your user data folder (`~/.local/share/carbon` on Linux, `%APPDATA%\carbon` on Windows and `~/Library/Application Support/carbon` on macOS), never in the folder the app was built in.
 
 ## Credits
 
