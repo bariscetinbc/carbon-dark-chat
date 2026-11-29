@@ -344,7 +344,7 @@ impl ChatApp {
         self.settings_page = SettingsPage::Accounts;
         self.settings_open = true;
         if focus_name {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("new_account_name")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("new_account_name")));
         }
     }
 
@@ -957,7 +957,7 @@ impl ChatApp {
                             p.accent,
                         );
                         let clicked = ui
-                            .interact(button, ui.id().with(("open_empty_account", i)), Sense::click())
+                            .interact(button, ui.scope_id().with(("open_empty_account", i)), Sense::click())
                             .clicked();
                         if clicked {
                             self.activate_account(i);
@@ -1169,12 +1169,12 @@ impl ChatApp {
         });
         if use_sidebar_search {
             self.message_search_open = false;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new("chat_search")));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("chat_search")));
         }
         if toggle_chat_search {
             self.message_search_open = !self.message_search_open;
             if self.message_search_open {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("message_search_input")));
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("message_search_input")));
             }
         }
         if new_chat && self.session_active {
@@ -1414,7 +1414,7 @@ impl ChatApp {
             Pos2::new(header.min.x + 10.0, header.min.y + 38.0),
             Pos2::new(header.min.x + 170.0, header.min.y + 70.0),
         );
-        let picker_click = ui.interact(picker, ui.id().with("account_picker"), Sense::click());
+        let picker_click = ui.interact(picker, ui.scope_id().with("account_picker"), Sense::click());
         let picker_fill = if picker_click.hovered() {
             p.surface_hover
         } else {
@@ -1467,13 +1467,13 @@ impl ChatApp {
         icon_search(ui.painter(), Pos2::new(icon_pts[2], icon_y), p.secondary, 6.0);
         for (i, x) in icon_pts.iter().enumerate() {
             let r = Rect::from_center_size(Pos2::new(*x, icon_y), Vec2::splat(38.0));
-            let resp = ui.interact(r, ui.id().with(("top_icon", i)), Sense::click());
+            let resp = ui.interact(r, ui.scope_id().with(("top_icon", i)), Sense::click());
             if i == 0 { let _ = resp.clone().on_hover_text("Add account / start chat"); }
             if resp.clicked() {
                 match i {
                     0 => self.new_chat_open = true,
                     1 => self.open_account_settings(ui.ctx(), false),
-                    _ => ui.ctx().memory_mut(|m| m.request_focus(egui::Id::new("chat_search"))),
+                    _ => ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique("chat_search"))),
                 }
             }
         }
@@ -1545,7 +1545,7 @@ impl ChatApp {
         ui.put(
             field,
             TextEdit::singleline(&mut self.search)
-                .id(egui::Id::new("chat_search"))
+                .id(egui::Id::unique("chat_search"))
                 .hint_text("Search")
                 .frame(Frame::NONE)
                 .text_color(p.text),
@@ -1556,7 +1556,7 @@ impl ChatApp {
                 Vec2::splat(24.0),
             );
             if ui
-                .interact(clear, ui.id().with("clear_search"), Sense::click())
+                .interact(clear, ui.scope_id().with("clear_search"), Sense::click())
                 .clicked()
             {
                 self.search.clear();
@@ -1594,7 +1594,7 @@ impl ChatApp {
                 if selected { p.accent } else { p.secondary },
             );
             if ui
-                .interact(r, ui.id().with(("filter", f.label())), Sense::click())
+                .interact(r, ui.scope_id().with(("filter", f.label())), Sense::click())
                 .clicked()
             {
                 self.filter = f;
@@ -1812,12 +1812,12 @@ impl ChatApp {
             icon_menu(ui.painter(), Pos2::new(icons[1], header.center().y), p.secondary);
             for (i, x) in icons.iter().enumerate() {
                 let r = Rect::from_center_size(Pos2::new(*x, header.center().y), Vec2::splat(40.0));
-                if ui.interact(r, ui.id().with(("head_icon", i)), Sense::click()).clicked() {
+                if ui.interact(r, ui.scope_id().with(("head_icon", i)), Sense::click()).clicked() {
                     if i == 0 {
                         self.message_search_open = !self.message_search_open;
                         if self.message_search_open {
                             ui.memory_mut(|m| {
-                                m.request_focus(egui::Id::new("message_search_input"))
+                                m.request_focus(egui::Id::unique("message_search_input"))
                             });
                         } else {
                             self.message_search.clear();
@@ -1895,7 +1895,7 @@ impl ChatApp {
         ui.put(
             field,
             TextEdit::singleline(&mut self.message_search)
-                .id(egui::Id::new("message_search_input"))
+                .id(egui::Id::unique("message_search_input"))
                 .hint_text("Find in this chat")
                 .frame(Frame::NONE)
                 .text_color(p.text),
@@ -1923,7 +1923,7 @@ impl ChatApp {
         );
         let close = Rect::from_center_size(Pos2::new(rect.max.x - 18.0, rect.center().y), Vec2::splat(26.0));
         if ui
-            .interact(close, ui.id().with("close_message_search"), Sense::click())
+            .interact(close, ui.scope_id().with("close_message_search"), Sense::click())
             .clicked()
         {
             self.message_search_open = false;
@@ -2204,7 +2204,7 @@ impl ChatApp {
         if ui
             .interact(
                 Rect::from_center_size(Pos2::new(icon_x, cy), Vec2::splat(42.0)),
-                ui.id().with("attach"),
+                ui.scope_id().with("attach"),
                 Sense::click(),
             )
             .clicked()
@@ -2222,7 +2222,7 @@ impl ChatApp {
         if ui
             .interact(
                 Rect::from_center_size(Pos2::new(emoji_x, cy), Vec2::splat(38.0)),
-                ui.id().with("emoji"),
+                ui.scope_id().with("emoji"),
                 Sense::click(),
             )
             .clicked()
@@ -2238,7 +2238,7 @@ impl ChatApp {
         ui.painter().rect_filled(input, CornerRadius::same(14), p.surface);
         let field = input.shrink2(Vec2::new(30.0, 2.0));
         let edit = TextEdit::singleline(&mut self.draft)
-            .id(egui::Id::new("composer_text"))
+            .id(egui::Id::unique("composer_text"))
             .hint_text("Type a message")
             .frame(Frame::NONE)
             .text_color(p.text);
@@ -2267,7 +2267,7 @@ impl ChatApp {
         if ui
             .interact(
                 Rect::from_center_size(send_c, Vec2::splat(48.0)),
-                ui.id().with("send"),
+                ui.scope_id().with("send"),
                 Sense::click(),
             )
             .clicked()
@@ -2297,7 +2297,7 @@ impl ChatApp {
                     Pos2::new(bar.min.x + 82.0 + i as f32 * 78.0, bar.max.y - 5.0),
                 );
                 if ui
-                    .interact(r, ui.id().with(("msg_action", i)), Sense::click())
+                    .interact(r, ui.scope_id().with(("msg_action", i)), Sense::click())
                     .clicked()
                 {
                     self.message_action(i, ui.ctx());
@@ -2345,7 +2345,7 @@ impl ChatApp {
             0 => {
                 let text = chat.messages[idx].text.clone();
                 self.draft = format!("> {}\n", text.chars().take(48).collect::<String>());
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("composer_text")));
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("composer_text")));
             }
             1 => {
                 let reaction = if chat.messages[idx].reaction.is_some() {
@@ -2722,7 +2722,7 @@ impl ChatApp {
         let button_label = format!("Open {}", service);
         let button_w = (button_label.chars().count() as f32 * 8.0 + 64.0).max(220.0);
         let btn = Rect::from_center_size(center + Vec2::new(0.0,94.0), Vec2::new(button_w,44.0));
-        let resp = ui.interact(btn, ui.id().with(("open_service",ai)), Sense::click());
+        let resp = ui.interact(btn, ui.scope_id().with(("open_service",ai)), Sense::click());
         let fill = if resp.hovered() { p.accent_soft } else { p.surface_hover };
         ui.painter().rect_filled(btn, CornerRadius::same(12), fill);
         ui.painter().text(btn.center(), Align2::CENTER_CENTER, &button_label, FontId::proportional(14.0*self.font_scale), p.text);
@@ -3019,7 +3019,7 @@ impl ChatApp {
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         TextEdit::singleline(&mut self.new_account_name)
-                                            .id(egui::Id::new("new_account_name"))
+                                            .id(egui::Id::unique("new_account_name"))
                                             .hint_text("Account name")
                                             .desired_width(180.0),
                                     );
@@ -3184,7 +3184,7 @@ impl ChatApp {
             self.toast = None;
             return;
         }
-        egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::unique("toast"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-20.0, 104.0))
             .show(ctx, |ui| {
                 Frame::new()

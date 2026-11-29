@@ -16,7 +16,7 @@ Ready-to-run files are attached to the [latest release](https://github.com/baris
 
 The Mac builds are ad-hoc signed, not notarized. If macOS blocks the first open, right-click the app and choose **Open**.
 
-To make a new release, push a tag starting with `v` (for example `v0.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
+Version 1.0 is tagged as `v1.0.0`. To make another release, push a tag starting with `v` (for example `v1.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
 
 ## Features
 
