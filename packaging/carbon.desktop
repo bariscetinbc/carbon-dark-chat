@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Carbon
+GenericName=Messaging Companion
+Comment=A dark desktop messaging companion
+Exec=carbon
+Icon=carbon
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupNotify=true

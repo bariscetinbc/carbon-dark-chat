@@ -11,10 +11,26 @@ pub struct SavedState {
     pub device_id: String,
 }
 
+/// Where this copy of the app keeps its settings. Chosen at runtime so a
+/// downloaded build never writes into the folder it was compiled in.
+pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Library/Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+
+    base.unwrap_or_else(|| PathBuf::from(".")).join("carbon")
+}
+
 fn file_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("data")
-        .join("chat-history.txt")
+    data_dir().join("chat-history.txt")
 }
 
 fn esc(value: &str) -> String {
@@ -313,7 +329,16 @@ pub fn parse(text: &str) -> Option<SavedState> {
 }
 
 pub fn load() -> Option<SavedState> {
-    parse(&fs::read_to_string(file_path()).ok()?)
+    if let Some(saved) = fs::read_to_string(file_path()).ok().and_then(|s| parse(&s)) {
+        return Some(saved);
+    }
+    // One-time move of state kept by older builds next to the source code.
+    let legacy = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("data")
+        .join("chat-history.txt");
+    let saved = parse(&fs::read_to_string(legacy).ok()?)?;
+    save(&saved.accounts, &saved.display_name, &saved.device_id);
+    Some(saved)
 }
 
 #[cfg(test)]

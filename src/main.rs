@@ -187,15 +187,12 @@ impl ChatApp {
         } else {
             account.service_id.clone()
         };
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("data")
-            .join(format!("{id}.db"));
+        let _ = std::fs::create_dir_all(state::data_dir());
+        let path = state::data_dir().join(format!("{id}.db"));
         // A stored companion link would reconnect without a scan. Erase it so
         // every launch begins with a fresh QR code and no chat history.
         wa::remove_store_files(&path);
-        let fallback = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("data")
-            .join(format!("wa-fallback-{idx}.db"));
+        let fallback = state::data_dir().join(format!("wa-fallback-{idx}.db"));
         wa::remove_store_files(&fallback);
         match WhatsApp::start(path) {
             Ok(wa) => Some(WaAccount {
