@@ -1,0 +1,9 @@
+/target/
+/data/
+/shots/
+/checks/
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store

@@ -1,0 +1,28 @@
+[package]
+name = "carbon"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "carbon"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = [
+    "glow",
+    "wayland",
+    "x11",
+    "default_fonts",
+    "clipboard",
+    "links",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = { version = "0.15", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "b422a8ed05132c65f410deb17f0f71b4fe4b4aae" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30"
+
+[profile.release]
+opt-level = 2
