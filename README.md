@@ -16,7 +16,7 @@ Ready-to-run files are attached to the [latest release](https://github.com/baris
 
 The Mac builds are ad-hoc signed, not notarized. If macOS blocks the first open, right-click the app and choose **Open**.
 
-Version 1.0 is tagged as `v1.0.0`. To make another release, push a tag starting with `v` (for example `v1.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
+Version 1.0.1 is tagged as `v1.0.1`; the first 1.0 release is `v1.0.0`. To make another release, push a tag starting with `v` (for example `v1.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
 
 ## Features
 
@@ -27,7 +27,7 @@ Version 1.0 is tagged as `v1.0.0`. To make another release, push a tag starting 
 - A searchable emoji picker that stays open while you choose, and faint chat wallpaper doodles
 - Find in the open chat (`Ctrl+F`), chat search (`Ctrl+K`), new chat (`Ctrl+N`) and Settings (`Ctrl+S`) shortcuts
 - Star a chat for the Favorites filter, copy its history or save it as a text file
-- Display and chat choices remembered between launches; other messaging services open in their own app or web window
+- Display, chat and notification choices remembered between launches, with a short sound for incoming messages; other messaging services open in their own app or web window
 - A `--screenshot <file.png>` option that draws 120 frames, saves the window and exits
 
 ## Build and run

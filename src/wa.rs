@@ -84,15 +84,21 @@ pub enum UiEvent {
 }
 
 #[derive(Clone, Copy)]
-struct SessionCommand {
-    clear_store: bool,
+enum SessionCommand {
+    /// Drop the saved phone link and start the QR flow again.
+    ClearStore,
+    /// Stop this session. `clear_store` also erases its saved phone link when
+    /// the account itself is being removed, not merely unlinked in place.
+    Shutdown { clear_store: bool },
 }
 
 pub struct WhatsApp {
     ui: UnboundedSender<UiEvent>,
     events: Mutex<UnboundedReceiver<UiEvent>>,
-    runtime: Arc<tokio::runtime::Runtime>,
-    client: Arc<Mutex<Option<Arc<Client>>>>,
+    /// `None` for a session that could not start; the UI still needs a safe
+    /// placeholder to receive status messages from.
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
+    client: Option<Arc<Mutex<Option<Arc<Client>>>>>,
     control: UnboundedSender<SessionCommand>,
 }
 
@@ -114,7 +120,13 @@ impl WhatsApp {
         let session_ui = ui_tx.clone();
         let session_control = control_tx.clone();
         let session_client = Arc::clone(&client);
-        let thread_name = format!("wa-{}", store_path.file_stem().and_then(|s| s.to_str()).unwrap_or("session"));
+        let thread_name = format!(
+            "wa-{}",
+            store_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+        );
 
         std::thread::Builder::new()
             .name(thread_name)
@@ -132,10 +144,24 @@ impl WhatsApp {
         Ok(Self {
             ui: ui_tx,
             events: Mutex::new(ui_rx),
-            runtime,
-            client,
+            runtime: Some(runtime),
+            client: Some(client),
             control: control_tx,
         })
+    }
+
+    /// A usable placeholder when no runtime can be created. It shows status
+    /// text and can be dropped safely, but it cannot send messages.
+    pub fn unavailable() -> Self {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel::<UiEvent>();
+        let (control_tx, _control_rx) = mpsc::unbounded_channel::<SessionCommand>();
+        Self {
+            ui: ui_tx,
+            events: Mutex::new(ui_rx),
+            runtime: None,
+            client: None,
+            control: control_tx,
+        }
     }
 
     pub fn try_recv(&self) -> Option<UiEvent> {
@@ -144,15 +170,29 @@ impl WhatsApp {
 
     /// Drop the saved companion link and mint a fresh QR code.
     pub fn relink(&self) {
-        let _ = self.control.send(SessionCommand { clear_store: true });
+        let _ = self.control.send(SessionCommand::ClearStore);
+    }
+
+    /// Stop this session and erase its local link, used when the account is
+    /// removed for good rather than just unlinked in Settings.
+    pub fn forget(&self) {
+        let _ = self
+            .control
+            .send(SessionCommand::Shutdown { clear_store: true });
     }
 
     /// Send a plain text message to a real WhatsApp chat. `local_id` comes
     /// from the UI so the echoed message and the phone's receipt refer to the
     /// same row even when identical texts arrive within one minute.
     pub fn send(&self, jid: &str, text: &str, local_id: &str) -> Result<(), String> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "WhatsApp is not available".to_owned())?;
         let client = self
             .client
+            .as_ref()
+            .ok_or_else(|| "WhatsApp is not available".to_owned())?
             .lock()
             .unwrap()
             .clone()
@@ -164,7 +204,7 @@ impl WhatsApp {
         let reporter = self.ui.clone();
         let chat = jid.to_owned();
         let local = local_id.to_owned();
-        self.runtime.spawn(async move {
+        runtime.spawn(async move {
             match client.send(SendRequest::new(&to, message)).await {
                 Ok(result) => {
                     let _ = reporter.send(UiEvent::Sent {
@@ -185,6 +225,16 @@ impl WhatsApp {
     }
 }
 
+impl Drop for WhatsApp {
+    fn drop(&mut self) {
+        // Removing an account or closing the app must not leave its companion
+        // session reconnecting in the background with no UI to receive events.
+        let _ = self
+            .control
+            .send(SessionCommand::Shutdown { clear_store: false });
+    }
+}
+
 /// Keep one session alive across QR rotations and link resets. When the SDK
 /// ends a session (expired QR, logout, dropped socket) we either reconnect or
 /// erase the stale link and open the fresh QR flow without restarting the app.
@@ -195,8 +245,12 @@ async fn run_sessions(
     mut control_rx: UnboundedReceiver<SessionCommand>,
     client_slot: Arc<Mutex<Option<Arc<Client>>>>,
 ) {
+    let mut shutdown = false;
 
     loop {
+        if shutdown {
+            return;
+        }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -246,15 +300,28 @@ async fn run_sessions(
         tokio::select! {
             _ = &mut handle => {}
             command = control_rx.recv() => {
-                if let Some(command) = command {
-                    clear_store = command.clear_store;
-                    let _ = client.shutdown().await;
-                    let _ = (&mut handle).await;
+                match command {
+                    Some(SessionCommand::ClearStore) => clear_store = true,
+                    Some(SessionCommand::Shutdown { clear_store: forget }) => {
+                        clear_store |= forget;
+                        shutdown = true;
+                    }
+                    None => shutdown = true,
                 }
+                let _ = client.shutdown().await;
+                let _ = (&mut handle).await;
             }
         }
         while let Ok(command) = control_rx.try_recv() {
-            clear_store |= command.clear_store;
+            match command {
+                SessionCommand::ClearStore => clear_store = true,
+                SessionCommand::Shutdown {
+                    clear_store: forget,
+                } => {
+                    clear_store |= forget;
+                    shutdown = true;
+                }
+            }
         }
 
         drop(client);
@@ -263,6 +330,11 @@ async fn run_sessions(
 
         if clear_store {
             remove_store_files(&path);
+        }
+        if shutdown {
+            return;
+        }
+        if clear_store {
             let _ = ui.send(UiEvent::Status("Preparing a fresh link code…".to_owned()));
             tokio::time::sleep(Duration::from_millis(400)).await;
         } else {
@@ -313,7 +385,9 @@ fn translate(
         }
         Event::PairingQrCodesExhausted(_) => {
             let _ = ui.send(UiEvent::QrExpired);
-            let _ = ui.send(UiEvent::Status("That code expired. Getting a fresh one…".to_owned()));
+            let _ = ui.send(UiEvent::Status(
+                "That code expired. Getting a fresh one…".to_owned(),
+            ));
         }
         Event::Disconnected(_) => {
             let _ = ui.send(UiEvent::Status("Disconnected — trying again".to_owned()));
@@ -323,7 +397,7 @@ fn translate(
             let _ = ui.send(UiEvent::Status(
                 "This device was unlinked. Getting a fresh code…".to_owned(),
             ));
-            let _ = control.send(SessionCommand { clear_store: true });
+            let _ = control.send(SessionCommand::ClearStore);
         }
         Event::Messages(batch) => {
             for item in batch.iter() {
@@ -333,7 +407,11 @@ fn translate(
                 let chat = item.info.source.chat.to_string();
                 let sender_jid = item.info.source.sender.to_string();
                 let sender = crate::data::friendly_contact_name(
-                    if item.info.push_name.is_empty() { None } else { Some(item.info.push_name.as_str()) },
+                    if item.info.push_name.is_empty() {
+                        None
+                    } else {
+                        Some(item.info.push_name.as_str())
+                    },
                     &sender_jid,
                 );
                 if !item.info.source.is_from_me && !item.info.push_name.is_empty() {
@@ -394,7 +472,12 @@ fn translate(
                 }
             }
             for conv in &history.conversations {
-                if let Some(name) = conv.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                if let Some(name) = conv
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                {
                     names.insert(crate::data::normalize_jid(&conv.id), name.to_owned());
                 }
             }
@@ -470,7 +553,10 @@ fn translate(
             // can update a row in place instead of appending a duplicate.
             let read = matches!(
                 receipt.r#type,
-                ReceiptType::Read | ReceiptType::ReadSelf | ReceiptType::Played | ReceiptType::PlayedSelf
+                ReceiptType::Read
+                    | ReceiptType::ReadSelf
+                    | ReceiptType::Played
+                    | ReceiptType::PlayedSelf
             );
             // `Sent` means "sent but NOT delivered" in this library: it must
             // keep the single tick. Only a real delivery ack earns the second
@@ -519,13 +605,9 @@ fn translate(
                 send_contact_name(ui, &update.jid.to_string(), name);
             }
         }
-        Event::ContactUpdated(updated) => {
-            // No name payload, but keep event handled for completeness.
-            let _ = ui.send(UiEvent::Status(format!(
-                "Contact updated: {}",
-                friendly_name(&updated.jid.to_string())
-            )));
-        }
+        // `ContactUpdated` carries no name payload here. Sending a generic
+        // "Contact updated" status would overwrite the more useful connection
+        // status, so it is intentionally left to the catch-all below.
         _ => {}
     }
 }
@@ -547,7 +629,10 @@ fn clock(secs: i64) -> String {
     let hour = seconds / 3600;
     let minute = (seconds % 3600) / 60;
     let suffix = if hour >= 12 { "PM" } else { "AM" };
-    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
     format!("{h12}:{minute:02} {suffix}")
 }
 

@@ -39,7 +39,9 @@ fn file_path() -> PathBuf {
 fn parse(text: &str) -> Prefs {
     let mut prefs = Prefs::default();
     for line in text.lines() {
-        let Some((key, value)) = line.split_once('=') else { continue };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
         let value = value.trim();
         match key.trim() {
             "theme" => prefs.theme = ThemeChoice::from_code(value.parse().unwrap_or(0)),

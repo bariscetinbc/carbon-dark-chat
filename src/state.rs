@@ -279,7 +279,13 @@ pub fn parse(text: &str) -> Option<SavedState> {
             let modern = line.starts_with("M3\t") || line.starts_with("M2\t");
             let with_time = line.starts_with("M3\t");
             let rest = line
-                .strip_prefix(if with_time { "M3\t" } else if modern { "M2\t" } else { "M\t" })
+                .strip_prefix(if with_time {
+                    "M3\t"
+                } else if modern {
+                    "M2\t"
+                } else {
+                    "M\t"
+                })
                 .unwrap_or("");
             let f: Vec<&str> = rest.split('\t').collect();
             let minimum = if modern { 9 } else { 8 };
@@ -294,10 +300,7 @@ pub fn parse(text: &str) -> Option<SavedState> {
                     meta: some(extra_index + 1).unwrap_or_default(),
                 },
                 "V" => MessageKind::Voice {
-                    seconds: f
-                        .get(extra_index)
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(0),
+                    seconds: f.get(extra_index).and_then(|v| v.parse().ok()).unwrap_or(0),
                 },
                 "I" => MessageKind::Image {
                     caption: some(extra_index).unwrap_or_default(),
@@ -331,7 +334,11 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 } else {
                     Delivery::Pending
                 },
-                reaction: if reaction.is_empty() { None } else { Some(reaction) },
+                reaction: if reaction.is_empty() {
+                    None
+                } else {
+                    Some(reaction)
+                },
                 reply: if reply.is_empty() { None } else { Some(reply) },
                 kind,
                 born: 0.0,
@@ -363,8 +370,8 @@ pub fn parse(text: &str) -> Option<SavedState> {
             a.service_id = format!("{}-{i}", a.kind.code());
         }
     }
-    // The default flag is only a quick pick now. Startup always begins with an
-    // empty session, so saved files are never rewritten to open an account.
+    // The default flag is a saved quick pick. Startup opens a confirmed
+    // WhatsApp account directly, without rewriting this saved file.
     Some(SavedState {
         accounts,
         display_name,
@@ -389,7 +396,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_accounts_never_open_automatically() {
+    fn saved_accounts_keep_quick_pick_without_activation() {
         let mut account = crate::data::external_account(
             crate::data::AccountKind::Telegram,
             0,

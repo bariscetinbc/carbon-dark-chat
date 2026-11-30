@@ -147,7 +147,10 @@ impl Message {
 /// fall back to a content match so saved chats still merge cleanly.
 pub fn merge_message(messages: &mut Vec<Message>, incoming: Message) -> bool {
     if !incoming.id.is_empty() {
-        if let Some(existing) = messages.iter_mut().find(|m| !m.id.is_empty() && m.id == incoming.id) {
+        if let Some(existing) = messages
+            .iter_mut()
+            .find(|m| !m.id.is_empty() && m.id == incoming.id)
+        {
             existing.text = incoming.text;
             existing.time = incoming.time;
             existing.timestamp = incoming.timestamp.max(existing.timestamp);
@@ -370,8 +373,11 @@ pub fn friendly_contact_name(name: Option<&str>, jid: &str) -> String {
     };
     // If name is just the raw JID/user/number, prefer formatted number.
     let jid_user = jid.split('@').next().unwrap_or(jid);
-    let digits_only = name.chars().all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-');
-    if name == jid || name == jid_user || (digits_only && name.chars().any(|c| c.is_ascii_digit())) {
+    let digits_only = name
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-');
+    if name == jid || name == jid_user || (digits_only && name.chars().any(|c| c.is_ascii_digit()))
+    {
         return fallback;
     }
     name.to_owned()
@@ -497,7 +503,7 @@ pub struct Account {
     pub chats: Vec<Chat>,
     /// For WhatsApp: store/db id. For Teams: URL.
     pub service_id: String,
-    /// Per-account options: silence its notifications and open it at startup.
+    /// Per-account options: silence its notifications and mark it as a quick pick.
     pub muted: bool,
     pub is_default: bool,
     /// True once a phone has confirmed this companion. Returning accounts open
@@ -514,12 +520,9 @@ impl Account {
     /// over conversation names, and raw numbers never win over either.
     pub fn contact_display_name(&self, jid: &str, fallback: Option<&str>) -> String {
         let number = friendly_number(jid);
-        for candidate in [
-            self.contact_names.get(jid).map(String::as_str),
-            fallback,
-        ]
-        .into_iter()
-        .flatten()
+        for candidate in [self.contact_names.get(jid).map(String::as_str), fallback]
+            .into_iter()
+            .flatten()
         {
             let name = friendly_contact_name(Some(candidate), jid);
             if name != number {
@@ -661,7 +664,10 @@ mod tests {
     fn redelivered_same_id_updates_instead_of_duplicating() {
         let mut messages = Vec::new();
         assert!(merge_message(&mut messages, msg("a", "hello", false, 100)));
-        assert!(!merge_message(&mut messages, msg("a", "hello edited", false, 100)));
+        assert!(!merge_message(
+            &mut messages,
+            msg("a", "hello edited", false, 100)
+        ));
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text, "hello edited");
     }
@@ -670,7 +676,11 @@ mod tests {
     fn receipts_only_change_matching_messages() {
         let mut messages = vec![msg("a", "one", true, 100), msg("b", "two", true, 101)];
         messages[0].delivery = Delivery::Pending;
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Read));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Read
+        ));
         assert_eq!(messages[0].delivery, Delivery::Read);
         assert_eq!(messages[1].delivery, Delivery::Sent);
     }
@@ -694,7 +704,11 @@ mod tests {
         messages[0].delivery = Delivery::Read;
         assert!(!merge_message(&mut messages, msg("a", "one", true, 100)));
         assert_eq!(messages[0].delivery, Delivery::Read);
-        assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
+        assert!(!mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Delivered
+        ));
         assert_eq!(messages[0].delivery, Delivery::Read);
     }
 
@@ -702,16 +716,36 @@ mod tests {
     fn delivery_moves_from_one_tick_to_two_grey_to_two_blue() {
         let mut messages = vec![msg("a", "one", true, 100)];
         messages[0].delivery = Delivery::Pending;
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Sent));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Sent
+        ));
         assert_eq!(messages[0].delivery, Delivery::Sent);
         // A repeated "sent" ack must not grant the second tick.
-        assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Sent));
+        assert!(!mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Sent
+        ));
         assert_eq!(messages[0].delivery, Delivery::Sent);
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Delivered
+        ));
         assert_eq!(messages[0].delivery, Delivery::Delivered);
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Read));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Read
+        ));
         assert_eq!(messages[0].delivery, Delivery::Read);
-        assert!(!mark_delivery(&mut messages, &["a".to_owned()], Delivery::Delivered));
+        assert!(!mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Delivered
+        ));
         assert_eq!(messages[0].delivery, Delivery::Read);
     }
 
@@ -719,9 +753,17 @@ mod tests {
     fn failures_clear_on_retry_and_all_states_have_labels() {
         let mut messages = vec![msg("a", "one", true, 100)];
         messages[0].delivery = Delivery::Pending;
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Failed));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Failed
+        ));
         assert_eq!(messages[0].delivery, Delivery::Failed);
-        assert!(mark_delivery(&mut messages, &["a".to_owned()], Delivery::Sent));
+        assert!(mark_delivery(
+            &mut messages,
+            &["a".to_owned()],
+            Delivery::Sent
+        ));
         assert_eq!(messages[0].delivery, Delivery::Sent);
         for state in [
             Delivery::Pending,

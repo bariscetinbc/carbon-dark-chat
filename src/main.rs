@@ -6,15 +6,18 @@ mod wa;
 
 use data::{
     chat_transcript, external_account, friendly_contact_name, initials_for, mark_delivery,
-    message_matches, safe_file_part, same_message_id, merge_message, Account, AccountKind, Chat,
+    merge_message, message_matches, safe_file_part, same_message_id, Account, AccountKind, Chat,
     Delivery, Filter, Message, MessageKind,
 };
-use std::collections::BTreeMap;
 use eframe::egui::{
-    self, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
-    Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextStyle, TextEdit, TextureHandle, Ui,
-    UiBuilder, Vec2, Window,
+    self, Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, TextStyle, TextureHandle, Ui, UiBuilder,
+    Vec2, Window,
 };
+use std::collections::BTreeMap;
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use theme::{apply_visuals, Palette, ThemeChoice};
 use wa::{UiEvent, WaChat, WaMessage, WhatsApp};
 
@@ -64,7 +67,7 @@ struct ChatApp {
     accounts: Vec<Account>,
     wa_accounts: Vec<Option<WaAccount>>, // aligned with accounts
     account: usize,
-    /// No account is active on launch; the person chooses one from the empty screen.
+    /// True once an account screen is open. Startup opens WhatsApp directly.
     session_active: bool,
     chat: String,
     filter: Filter,
@@ -182,8 +185,8 @@ impl ChatApp {
             ),
         };
         for account in &mut accounts {
-            // Saved conversations stay on disk, but the UI keeps them hidden
-            // until the phone confirms this device again (see wa_paired).
+            // Returning confirmed accounts reopen their saved conversations;
+            // a fresh link stays hidden until the phone confirms the device.
             if account.initials.trim().is_empty() {
                 account.initials = initials_for(&account.name);
             }
@@ -319,14 +322,24 @@ impl ChatApp {
                 qr: None,
                 qr_texture: None,
             }),
-            Err(err) => Some(WaAccount {
-                wa: WhatsApp::start(fallback).expect("wa"),
-                status: format!("Could not start: {err}"),
-                paired: Self::opens_saved_chats(account, fallback_saved),
-                saved_link: fallback_saved,
-                qr: None,
-                qr_texture: None,
-            }),
+            Err(err) => match WhatsApp::start(fallback) {
+                Ok(wa) => Some(WaAccount {
+                    wa,
+                    status: format!("Primary store unavailable: {err}"),
+                    paired: Self::opens_saved_chats(account, fallback_saved),
+                    saved_link: fallback_saved,
+                    qr: None,
+                    qr_texture: None,
+                }),
+                Err(fallback_err) => Some(WaAccount {
+                    wa: WhatsApp::unavailable(),
+                    status: format!("Could not start WhatsApp: {err}; fallback: {fallback_err}"),
+                    paired: false,
+                    saved_link: false,
+                    qr: None,
+                    qr_texture: None,
+                }),
+            },
         }
     }
 
@@ -400,7 +413,10 @@ impl ChatApp {
             return;
         }
         let (name, text) = if all {
-            (format!("all-chats-{stamp}.txt"), self.all_chat_transcripts())
+            (
+                format!("all-chats-{stamp}.txt"),
+                self.all_chat_transcripts(),
+            )
         } else {
             match self.chat() {
                 Some(chat) => (
@@ -453,7 +469,9 @@ impl ChatApp {
         {
             index
         } else {
-            self.accounts[account].chats.insert(0, Chat::whatsapp(&name, jid));
+            self.accounts[account]
+                .chats
+                .insert(0, Chat::whatsapp(&name, jid));
             0
         };
         self.chat = self.accounts[account].chats[idx].name.clone();
@@ -522,7 +540,12 @@ impl ChatApp {
             merged.sort_by_key(|c| std::cmp::Reverse(c.last_timestamp()));
             account.chats = merged;
         }
-        if self.account == account_idx && !self.accounts[account_idx].chats.iter().any(|c| c.name == self.chat) {
+        if self.account == account_idx
+            && !self.accounts[account_idx]
+                .chats
+                .iter()
+                .any(|c| c.name == self.chat)
+        {
             self.chat = first_chat_name(&self.accounts, account_idx).unwrap_or(current_name);
         }
     }
@@ -543,11 +566,14 @@ impl ChatApp {
         {
             Some(index) => index,
             None => {
-                self.accounts[account_idx].chats.insert(0, Chat::whatsapp(name, chat_jid));
+                self.accounts[account_idx]
+                    .chats
+                    .insert(0, Chat::whatsapp(name, chat_jid));
                 0
             }
         };
-        let selected = self.account == account_idx && self.chat == self.accounts[account_idx].chats[index].name;
+        let selected = self.account == account_idx
+            && self.chat == self.accounts[account_idx].chats[index].name;
         let text = message.text.clone();
         let time = message.time.clone();
         let now = ctx.input(|i| i.time);
@@ -577,24 +603,25 @@ impl ChatApp {
             // The phone echoes our own sends back with its real id. Recognise
             // the optimistic row we already showed and adopt that id instead of
             // drawing the same message twice.
-            let echoed = message.outgoing && chat.messages.iter_mut().any(|row| {
-                if row.outgoing
-                    && row.id.starts_with("local-")
-                    && row.text == text
-                    && (row.timestamp == 0
-                        || message.timestamp == 0
-                        || (row.timestamp - message.timestamp).abs() <= 180)
-                {
-                    row.id = incoming.id.clone();
-                    row.time = incoming.time.clone();
-                    row.timestamp = incoming.timestamp;
-                    row.delivery = Delivery::advance(row.delivery, early_status);
-                    row.born = now;
-                    true
-                } else {
-                    false
-                }
-            });
+            let echoed = message.outgoing
+                && chat.messages.iter_mut().any(|row| {
+                    if row.outgoing
+                        && row.id.starts_with("local-")
+                        && row.text == text
+                        && (row.timestamp == 0
+                            || message.timestamp == 0
+                            || (row.timestamp - message.timestamp).abs() <= 180)
+                    {
+                        row.id = incoming.id.clone();
+                        row.time = incoming.time.clone();
+                        row.timestamp = incoming.timestamp;
+                        row.delivery = Delivery::advance(row.delivery, early_status);
+                        row.born = now;
+                        true
+                    } else {
+                        false
+                    }
+                });
             let added = if echoed {
                 false
             } else {
@@ -625,19 +652,27 @@ impl ChatApp {
     fn handle_wa_events(&mut self, ctx: &Context) {
         let mut changed = false;
         for ai in 0..self.accounts.len() {
-            if self.accounts[ai].kind != AccountKind::WhatsApp { continue; }
+            if self.accounts[ai].kind != AccountKind::WhatsApp {
+                continue;
+            }
             let mut events = Vec::new();
             if let Some(wa) = self.wa_accounts.get_mut(ai).and_then(|w| w.as_mut()) {
-                while let Some(event) = wa.wa.try_recv() { events.push(event); }
+                while let Some(event) = wa.wa.try_recv() {
+                    events.push(event);
+                }
             }
             for event in events {
-                // Only link-state events may pass while chats are locked.
-                // Saved chat content is ignored until the phone confirms the
-                // device again, by a fresh scan or by a real reconnect.
+                // Only link-state events pass while a new link is waiting for
+                // phone confirmation. Saved chat content for a confirmed
+                // returning account is already visible from the start.
                 let state_event = matches!(
                     &event,
-                    UiEvent::Qr(_) | UiEvent::Status(_) | UiEvent::Paired
-                        | UiEvent::Reconnected | UiEvent::Unlinked | UiEvent::QrExpired
+                    UiEvent::Qr(_)
+                        | UiEvent::Status(_)
+                        | UiEvent::Paired
+                        | UiEvent::Reconnected
+                        | UiEvent::Unlinked
+                        | UiEvent::QrExpired
                 );
                 if !state_event && !self.wa_paired(ai) {
                     continue;
@@ -645,7 +680,11 @@ impl ChatApp {
                 match event {
                     UiEvent::Qr(code) => {
                         let was_paired = self.wa_paired(ai);
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.qr_texture=None; wa.qr=Some(code); wa.paired=false; }
+                        if let Some(wa) = self.wa_accounts[ai].as_mut() {
+                            wa.qr_texture = None;
+                            wa.qr = Some(code);
+                            wa.paired = false;
+                        }
                         // A QR for a previously linked account means the phone
                         // no longer accepts that link, so saved chats must not
                         // linger as if the account were still logged in.
@@ -654,52 +693,104 @@ impl ChatApp {
                             self.clear_account_history(ai);
                             changed = true;
                         }
-                    },
-                    UiEvent::Status(text) => if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.status=text; },
+                    }
+                    UiEvent::Status(text) => {
+                        if let Some(wa) = self.wa_accounts[ai].as_mut() {
+                            wa.status = text;
+                        }
+                    }
                     UiEvent::Paired => {
                         // Only a first scan clears the model. A reconnect or a
                         // repeated scan confirmation must not erase the chats
                         // that just arrived from history sync.
                         let was_paired = self.wa_paired(ai);
-                        if !was_paired { self.clear_account_history(ai); }
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=true; clear_qr(wa); wa.saved_link=true; }
+                        if !was_paired {
+                            self.clear_account_history(ai);
+                        }
+                        if let Some(wa) = self.wa_accounts[ai].as_mut() {
+                            wa.paired = true;
+                            clear_qr(wa);
+                            wa.saved_link = true;
+                        }
                         // Remember the confirmation so the next launch reopens
                         // these chats instead of locking them again.
                         self.accounts[ai].logged_in = true;
-                        if self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
+                        if self.adding_whatsapp == Some(ai) {
+                            self.adding_whatsapp = None;
+                        }
                         changed = true;
-                    },
+                    }
                     UiEvent::Reconnected => {
-                        let (was_paired, can_unlock) = match self.wa_accounts.get(ai).and_then(|w| w.as_ref()) {
-                            Some(wa) => (wa.paired, wa.paired || wa.saved_link),
-                            None => (false, false),
-                        };
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() {
+                        let (was_paired, can_unlock) =
+                            match self.wa_accounts.get(ai).and_then(|w| w.as_ref()) {
+                                Some(wa) => (wa.paired, wa.paired || wa.saved_link),
+                                None => (false, false),
+                            };
+                        if let Some(wa) = self.wa_accounts[ai].as_mut() {
                             wa.status = if can_unlock {
                                 "Connected — your chats are up to date".to_owned()
                             } else {
                                 "Connected — scan to link a new phone".to_owned()
                             };
-                            if can_unlock { wa.paired=true; clear_qr(wa); }
+                            if can_unlock {
+                                wa.paired = true;
+                                clear_qr(wa);
+                            }
                         }
-                        if can_unlock && self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
-                        if can_unlock && !was_paired { self.accounts[ai].logged_in = true; }
+                        if can_unlock && self.adding_whatsapp == Some(ai) {
+                            self.adding_whatsapp = None;
+                        }
+                        if can_unlock && !was_paired {
+                            self.accounts[ai].logged_in = true;
+                        }
                         changed |= can_unlock && !was_paired;
-                    },
+                    }
                     UiEvent::Unlinked | UiEvent::QrExpired => {
                         self.clear_account_history(ai);
-                        if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=false; wa.saved_link=false; clear_qr(wa); }
+                        if let Some(wa) = self.wa_accounts[ai].as_mut() {
+                            wa.paired = false;
+                            wa.saved_link = false;
+                            clear_qr(wa);
+                        }
                         self.accounts[ai].logged_in = false;
                         changed = true;
-                    },
-                    UiEvent::Chats(chats) => { self.merge_chats(ai, chats); changed = true; },
-                    UiEvent::Message { chat, name, group, message } => { self.add_wa_message(ai, &chat, &name, group, message, ctx); changed = true; },
-                    UiEvent::Sent { chat, local_id, real_id } => {
+                    }
+                    UiEvent::Chats(chats) => {
+                        self.merge_chats(ai, chats);
+                        changed = true;
+                    }
+                    UiEvent::Message {
+                        chat,
+                        name,
+                        group,
+                        message,
+                    } => {
+                        let incoming = !message.outgoing;
+                        self.add_wa_message(ai, &chat, &name, group, message, ctx);
+                        if incoming && self.notifications && self.sound && !self.accounts[ai].muted
+                        {
+                            play_message_sound();
+                        }
+                        changed = true;
+                    }
+                    UiEvent::Sent {
+                        chat,
+                        local_id,
+                        real_id,
+                    } => {
                         // A read or delivery receipt may already be waiting for
                         // this id; apply the furthest state it reported.
                         let early_status = self.take_early_receipts(&real_id);
-                        if let Some(c) = self.accounts[ai].chats.iter_mut().find(|c| c.peer_id.as_deref()==Some(chat.as_str())) {
-                            if let Some(row) = c.messages.iter_mut().find(|m| same_message_id(&m.id, &local_id)) {
+                        if let Some(c) = self.accounts[ai]
+                            .chats
+                            .iter_mut()
+                            .find(|c| c.peer_id.as_deref() == Some(chat.as_str()))
+                        {
+                            if let Some(row) = c
+                                .messages
+                                .iter_mut()
+                                .find(|m| same_message_id(&m.id, &local_id))
+                            {
                                 row.id = real_id;
                                 row.delivery = Delivery::advance(row.delivery, early_status);
                             }
@@ -715,24 +806,45 @@ impl ChatApp {
                         self.notify(format!("Not sent: {error}"), ctx);
                         changed = true;
                     }
-                    UiEvent::Receipt { chat, ids, read, delivered, failed, group } => {
+                    UiEvent::Receipt {
+                        chat,
+                        ids,
+                        read,
+                        delivered,
+                        failed,
+                        group,
+                    } => {
                         // WhatsApp can send a receipt from a linked JID that
                         // differs from the conversation's address. Fall back to
                         // the message id so the ticks still reach the right row.
                         let normalized = data::normalize_jid(&chat);
                         let target = self.accounts[ai].chats.iter().position(|c| {
                             c.peer_id.as_deref() == Some(chat.as_str())
-                                || c.peer_id.as_deref().is_some_and(|jid| data::normalize_jid(jid) == normalized)
-                                || c.messages.iter().any(|m| ids.iter().any(|id| same_message_id(&m.id, id)))
+                                || c.peer_id
+                                    .as_deref()
+                                    .is_some_and(|jid| data::normalize_jid(jid) == normalized)
+                                || c.messages
+                                    .iter()
+                                    .any(|m| ids.iter().any(|id| same_message_id(&m.id, id)))
                         });
                         // If a receipt beat the send confirmation, remember it
                         // under the real id and apply it when that row appears.
-                        let unmatched: Vec<(String, Delivery)> = if (read || delivered) && !ids.is_empty() {
-                            let state = if read { Delivery::Read } else { Delivery::Delivered };
+                        let unmatched: Vec<(String, Delivery)> = if (read || delivered || failed)
+                            && !ids.is_empty()
+                        {
+                            let state = if read {
+                                Delivery::Read
+                            } else if failed {
+                                Delivery::Failed
+                            } else {
+                                Delivery::Delivered
+                            };
                             ids.iter()
-                                .filter(|id| !self.accounts[ai].chats.iter().any(|c| {
-                                    c.messages.iter().any(|m| same_message_id(&m.id, id))
-                                }))
+                                .filter(|id| {
+                                    !self.accounts[ai].chats.iter().any(|c| {
+                                        c.messages.iter().any(|m| same_message_id(&m.id, id))
+                                    })
+                                })
                                 .map(|id| (id.split('@').next().unwrap_or(id).to_owned(), state))
                                 .collect()
                         } else {
@@ -743,10 +855,12 @@ impl ChatApp {
                             // order: the second grey tick shows before the
                             // blue pair, and an older echo cannot undo it.
                             if read {
-                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
+                                changed |=
+                                    mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
                                 changed |= mark_delivery(&mut c.messages, &ids, Delivery::Read);
                             } else if delivered {
-                                changed |= mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
+                                changed |=
+                                    mark_delivery(&mut c.messages, &ids, Delivery::Delivered);
                             } else if failed {
                                 changed |= mark_delivery(&mut c.messages, &ids, Delivery::Failed);
                             }
@@ -755,7 +869,11 @@ impl ChatApp {
                             // sent up to now has reached the recipient; in a
                             // group it would overstate a single person's read.
                             if ids.is_empty() && !group && (read || delivered) {
-                                let target = if read { Delivery::Read } else { Delivery::Delivered };
+                                let target = if read {
+                                    Delivery::Read
+                                } else {
+                                    Delivery::Delivered
+                                };
                                 for message in c.messages.iter_mut().filter(|m| m.outgoing) {
                                     let next = Delivery::advance(message.delivery, target);
                                     if next != message.delivery {
@@ -766,7 +884,8 @@ impl ChatApp {
                             }
                         }
                         for (id, state) in unmatched {
-                            let entry = self.pending_receipts.entry(id).or_insert(Delivery::Pending);
+                            let entry =
+                                self.pending_receipts.entry(id).or_insert(Delivery::Pending);
                             *entry = Delivery::advance(*entry, state);
                         }
                         if self.pending_receipts.len() > 512 {
@@ -774,18 +893,25 @@ impl ChatApp {
                         }
                     }
                     UiEvent::Typing { chat, active } => {
-                        if active { self.typing = Some((chat, ctx.input(|i| i.time) + 4.0)); }
-                        else if self.typing.as_ref().is_some_and(|(jid, _)| jid == &chat) { self.typing = None; }
+                        if active {
+                            self.typing = Some((chat, ctx.input(|i| i.time) + 4.0));
+                        } else if self.typing.as_ref().is_some_and(|(jid, _)| jid == &chat) {
+                            self.typing = None;
+                        }
                         ctx.request_repaint();
                     }
                     UiEvent::ContactName { jid, name } => {
                         let cleaned = name.trim();
-                        if cleaned.is_empty() { continue; }
+                        if cleaned.is_empty() {
+                            continue;
+                        }
                         let jid = data::normalize_jid(&jid);
                         let normalized = friendly_contact_name(Some(cleaned), &jid);
                         let account = &mut self.accounts[ai];
                         if account.contact_names.get(&jid) != Some(&normalized) {
-                            account.contact_names.insert(jid.clone(), normalized.clone());
+                            account
+                                .contact_names
+                                .insert(jid.clone(), normalized.clone());
                             changed = true;
                         }
                         for c in &mut account.chats {
@@ -804,12 +930,21 @@ impl ChatApp {
                 ctx.request_repaint();
             }
         }
-        if changed { self.persist(); }
+        if changed {
+            self.persist();
+        }
     }
 
     fn qr_texture_for(&mut self, ai: usize, ctx: &Context, code: &str) -> Option<TextureHandle> {
-        if let Some((cached, texture)) = self.wa_accounts.get(ai).and_then(|w| w.as_ref()).and_then(|w| w.qr_texture.as_ref()) {
-            if cached == code { return Some(texture.clone()); }
+        if let Some((cached, texture)) = self
+            .wa_accounts
+            .get(ai)
+            .and_then(|w| w.as_ref())
+            .and_then(|w| w.qr_texture.as_ref())
+        {
+            if cached == code {
+                return Some(texture.clone());
+            }
         }
         let qr = qrcode::QrCode::new(code).ok()?;
         let colors = qr.to_colors();
@@ -835,11 +970,12 @@ impl ChatApp {
                 }
             }
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [side, side],
-            &pixels,
+        let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &pixels);
+        let texture = ctx.load_texture(
+            format!("whatsapp-qr-{ai}"),
+            image,
+            egui::TextureOptions::NEAREST,
         );
-        let texture = ctx.load_texture(format!("whatsapp-qr-{ai}"), image, egui::TextureOptions::NEAREST);
         if let Some(wa) = self.wa_accounts.get_mut(ai).and_then(|w| w.as_mut()) {
             wa.qr_texture = Some((code.to_owned(), texture.clone()));
         }
@@ -851,10 +987,7 @@ impl ChatApp {
     fn draw_empty_session(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
         let ctx = ui.ctx().clone();
         let header_h = 96.0;
-        let header = Rect::from_min_max(
-            rect.min,
-            Pos2::new(rect.max.x, rect.min.y + header_h),
-        );
+        let header = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + header_h));
         ui.painter().rect_filled(header, 0.0, p.panel);
         draw_rule(
             ui.painter(),
@@ -953,11 +1086,12 @@ impl ChatApp {
             } else {
                 ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
                     for (i, name, service, initials) in entries {
-                        let row = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width().min(520.0), 46.0),
-                            Sense::click(),
-                        )
-                        .0;
+                        let row = ui
+                            .allocate_exact_size(
+                                Vec2::new(ui.available_width().min(520.0), 46.0),
+                                Sense::click(),
+                            )
+                            .0;
                         let fill = if ui.rect_contains_pointer(row) {
                             p.surface_hover
                         } else {
@@ -974,12 +1108,8 @@ impl ChatApp {
                             scale,
                         );
                         let font = FontId::proportional(13.5 * scale);
-                        let shown = clipped_text(
-                            ui,
-                            &name,
-                            font.clone(),
-                            (row.width() - 150.0).max(40.0),
-                        );
+                        let shown =
+                            clipped_text(ui, &name, font.clone(), (row.width() - 150.0).max(40.0));
                         ui.painter().text(
                             Pos2::new(row.min.x + 46.0, row.center().y - 8.0),
                             Align2::LEFT_CENTER,
@@ -998,7 +1128,8 @@ impl ChatApp {
                             Pos2::new(row.max.x - 45.0, row.center().y),
                             Vec2::new(72.0, 30.0),
                         );
-                        ui.painter().rect_filled(button, CornerRadius::same(8), p.accent_soft);
+                        ui.painter()
+                            .rect_filled(button, CornerRadius::same(8), p.accent_soft);
                         ui.painter().text(
                             button.center(),
                             Align2::CENTER_CENTER,
@@ -1007,7 +1138,11 @@ impl ChatApp {
                             p.accent,
                         );
                         let clicked = ui
-                            .interact(button, ui.scope_id().with(("open_empty_account", i)), Sense::click())
+                            .interact(
+                                button,
+                                ui.scope_id().with(("open_empty_account", i)),
+                                Sense::click(),
+                            )
                             .clicked();
                         if clicked {
                             self.activate_account(i);
@@ -1031,24 +1166,50 @@ impl ChatApp {
         ui.add_space(30.0);
         let (code, status) = if let Some(wa) = self.wa_accounts.get(ai).and_then(|w| w.as_ref()) {
             (wa.qr.clone(), wa.status.clone())
-        } else { (None, "WhatsApp not available".to_owned()) };
+        } else {
+            (None, "WhatsApp not available".to_owned())
+        };
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(&self.accounts[ai].name).size(24.0 * self.font_scale).color(p.accent).strong());
+            ui.label(
+                RichText::new(&self.accounts[ai].name)
+                    .size(24.0 * self.font_scale)
+                    .color(p.accent)
+                    .strong(),
+            );
             ui.add_space(8.0);
-            ui.label(RichText::new("Link your phone").size(18.0 * self.font_scale).color(p.text));
+            ui.label(
+                RichText::new("Link your phone")
+                    .size(18.0 * self.font_scale)
+                    .color(p.text),
+            );
             ui.add_space(10.0);
-            ui.label(RichText::new("On your phone: WhatsApp → Linked Devices → Link a Device").color(p.secondary));
+            ui.label(
+                RichText::new("On your phone: WhatsApp → Linked Devices → Link a Device")
+                    .color(p.secondary),
+            );
             ui.add_space(18.0);
-            match code.as_deref().and_then(|c| self.qr_texture_for(ai, ui.ctx(), c)) {
-                Some(texture) => { ui.add(egui::Image::from_texture(&texture).fit_to_exact_size(Vec2::splat(256.0))); }
-                None => { ui.add_space(256.0); ui.label(RichText::new("Waiting for a QR code…").color(p.dim)); }
+            match code
+                .as_deref()
+                .and_then(|c| self.qr_texture_for(ai, ui.ctx(), c))
+            {
+                Some(texture) => {
+                    ui.add(
+                        egui::Image::from_texture(&texture).fit_to_exact_size(Vec2::splat(256.0)),
+                    );
+                }
+                None => {
+                    ui.add_space(256.0);
+                    ui.label(RichText::new("Waiting for a QR code…").color(p.dim));
+                }
             }
             ui.add_space(12.0);
             ui.label(RichText::new(status).color(p.secondary));
             ui.add_space(8.0);
             if ui.button("Get a new code").clicked() {
                 if let Some(wa) = self.wa_accounts.get_mut(ai).and_then(|w| w.as_mut()) {
-                    wa.wa.relink(); clear_qr(wa); wa.status="Preparing a fresh link code…".to_owned();
+                    wa.wa.relink();
+                    clear_qr(wa);
+                    wa.status = "Preparing a fresh link code…".to_owned();
                 }
                 ctx.request_repaint();
             }
@@ -1060,7 +1221,11 @@ impl ChatApp {
                     self.account_menu = true;
                 }
             });
-            ui.label(RichText::new("Codes refresh automatically while this window is open.").small().color(p.dim));
+            ui.label(
+                RichText::new("Codes refresh automatically while this window is open.")
+                    .small()
+                    .color(p.dim),
+            );
         });
     }
 
@@ -1251,7 +1416,9 @@ impl ChatApp {
     }
 
     fn cancel_adding_whatsapp(&mut self, ctx: &Context) {
-        let Some(idx) = self.adding_whatsapp else { return; };
+        let Some(idx) = self.adding_whatsapp else {
+            return;
+        };
         if idx >= self.accounts.len() || self.accounts[idx].kind != AccountKind::WhatsApp {
             self.adding_whatsapp = None;
             return;
@@ -1264,6 +1431,9 @@ impl ChatApp {
         if paired {
             self.adding_whatsapp = None;
             return;
+        }
+        if let Some(wa) = self.wa_accounts.get(idx).and_then(|w| w.as_ref()) {
+            wa.wa.forget();
         }
         self.accounts.remove(idx);
         if idx < self.wa_accounts.len() {
@@ -1315,7 +1485,13 @@ impl ChatApp {
         let kind = kind.unwrap_or(MessageKind::Text);
         let time = chrono_like_time();
         let now = ctx.input(|i| i.time);
-        let local_id = format!("local-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+        let local_id = format!(
+            "local-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
         let jid = self.chat().and_then(|c| c.peer_id.clone());
         let (delivery, note) = match jid.as_deref() {
             Some(jid) => match self.wa_accounts.get(ai).and_then(|w| w.as_ref()) {
@@ -1325,7 +1501,10 @@ impl ChatApp {
                 },
                 None => (Delivery::Failed, "WhatsApp is not available".to_owned()),
             },
-            None => (Delivery::Failed, "Select a WhatsApp chat to send messages".to_owned()),
+            None => (
+                Delivery::Failed,
+                "Select a WhatsApp chat to send messages".to_owned(),
+            ),
         };
         if let Some(c) = self.chat_mut() {
             let mut row = Message::text(&body, &time, true);
@@ -1335,14 +1514,20 @@ impl ChatApp {
             row.kind = kind;
             row.born = now;
             c.messages.push(row);
-            c.preview = if body.is_empty() { "Attachment".to_owned() } else { body };
+            c.preview = if body.is_empty() {
+                "Attachment".to_owned()
+            } else {
+                body
+            };
             c.time = time;
         }
         self.draft.clear();
         self.focused_message = None;
         self.attach_open = false;
         self.persist();
-        if self.notifications { self.notify(note, ctx); }
+        if self.notifications {
+            self.notify(note, ctx);
+        }
     }
 
     fn logic(&mut self, ctx: &Context) {
@@ -1359,8 +1544,12 @@ impl ChatApp {
             .any(|m| m.born > 0.0 && now - m.born < 0.55);
         let typing_live = self.typing.as_ref().is_some_and(|(_, until)| *until > now);
         // subtle ambient animation for account chips / toasts
-        ctx.request_repaint_after(std::time::Duration::from_millis(if animating || typing_live { 33 } else { 500 }));
-        if !typing_live && self.typing.is_some() { self.typing = None; }
+        ctx.request_repaint_after(std::time::Duration::from_millis(
+            if animating || typing_live { 33 } else { 500 },
+        ));
+        if !typing_live && self.typing.is_some() {
+            self.typing = None;
+        }
 
         if let Some(shot) = self.shot.as_mut() {
             shot.frames += 1;
@@ -1401,47 +1590,45 @@ impl ChatApp {
         let ctx = &ctx;
         let p = self.p();
         {
-                let full = ui.available_rect_before_wrap();
-                let divider = (full.width() * 0.36).clamp(250.0, 320.0);
-                let left = Rect::from_min_max(
-                    full.min,
-                    Pos2::new(full.min.x + divider, full.max.y),
-                );
-                let right = Rect::from_min_max(
+            let full = ui.available_rect_before_wrap();
+            let divider = (full.width() * 0.36).clamp(250.0, 320.0);
+            let left = Rect::from_min_max(full.min, Pos2::new(full.min.x + divider, full.max.y));
+            let right = Rect::from_min_max(Pos2::new(left.max.x, full.min.y), full.max);
+            ui.painter().rect_filled(full, 0.0, p.chat);
+            if !self.session_active {
+                self.draw_empty_session(ui, full, p);
+            } else {
+                ui.painter().rect_filled(left, 0.0, p.panel);
+                draw_rule(
+                    ui.painter(),
                     Pos2::new(left.max.x, full.min.y),
-                    full.max,
+                    Pos2::new(left.max.x, full.max.y),
+                    p,
                 );
-                ui.painter().rect_filled(full, 0.0, p.chat);
-                if !self.session_active {
-                    self.draw_empty_session(ui, full, p);
-                } else {
-                    ui.painter().rect_filled(left, 0.0, p.panel);
-                    draw_rule(
-                        ui.painter(),
-                        Pos2::new(left.max.x, full.min.y),
-                        Pos2::new(left.max.x, full.max.y),
-                        p,
-                    );
 
-                    let mut left_ui = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(left)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    self.draw_sidebar(&mut left_ui, left, p);
-                    let mut right_ui = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(right)
-                            .layout(Layout::top_down(Align::Min)),
-                    );
-                    match self.accounts[self.account].kind {
-                        AccountKind::WhatsApp => {
-                            let paired = self.wa_paired(self.account);
-                            if paired { self.draw_conversation(&mut right_ui, right, p); } else { self.draw_link_screen(&mut right_ui, right, p); }
+                let mut left_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(left)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                self.draw_sidebar(&mut left_ui, left, p);
+                let mut right_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(right)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                match self.accounts[self.account].kind {
+                    AccountKind::WhatsApp => {
+                        let paired = self.wa_paired(self.account);
+                        if paired {
+                            self.draw_conversation(&mut right_ui, right, p);
+                        } else {
+                            self.draw_link_screen(&mut right_ui, right, p);
                         }
-                        _ => self.draw_external_screen(&mut right_ui, right, p),
                     }
+                    _ => self.draw_external_screen(&mut right_ui, right, p),
                 }
+            }
         }
 
         if self.settings_open {
@@ -1452,7 +1639,6 @@ impl ChatApp {
         }
         self.draw_popups(ctx);
         self.draw_toast(ctx, p);
-
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
@@ -1461,11 +1647,16 @@ impl ChatApp {
         ui.painter().rect_filled(header, 0.0, p.panel);
 
         let me = &self.accounts[self.account];
+        // On a narrow sidebar the account picker shrinks so the header icons
+        // never sit on top of it.
+        let picker_left = header.min.x + 10.0;
+        let picker_right = (header.min.x + 170.0).min(header.max.x - 112.0);
         let picker = Rect::from_min_max(
-            Pos2::new(header.min.x + 10.0, header.min.y + 38.0),
-            Pos2::new(header.min.x + 170.0, header.min.y + 70.0),
+            Pos2::new(picker_left, header.min.y + 38.0),
+            Pos2::new(picker_right, header.min.y + 70.0),
         );
-        let picker_click = ui.interact(picker, ui.scope_id().with("account_picker"), Sense::click());
+        let picker_click =
+            ui.interact(picker, ui.scope_id().with("account_picker"), Sense::click());
         let picker_fill = if picker_click.hovered() {
             p.surface_hover
         } else {
@@ -1474,13 +1665,27 @@ impl ChatApp {
         ui.painter().rect_filled(
             Rect::from_min_max(
                 Pos2::new(header.min.x + 52.0, header.min.y + 40.0),
-                Pos2::new(header.min.x + 166.0, header.min.y + 68.0),
+                Pos2::new(picker_right - 4.0, header.min.y + 68.0),
             ),
             CornerRadius::same(10),
             picker_fill,
         );
-        chip_avatar(ui.painter(), Pos2::new(header.min.x + 32.0, header.min.y + 54.0), 18.0, me.avatar, p.accent, &me.initials, self.font_scale);
-        let chip_name = clipped_text(ui, &me.name, FontId::proportional(13.5 * self.font_scale), 84.0);
+        chip_avatar(
+            ui.painter(),
+            Pos2::new(header.min.x + 32.0, header.min.y + 54.0),
+            18.0,
+            me.avatar,
+            p.accent,
+            &me.initials,
+            self.font_scale,
+        );
+        let name_room = (picker_right - header.min.x - 74.0).max(20.0);
+        let chip_name = clipped_text(
+            ui,
+            &me.name,
+            FontId::proportional(13.5 * self.font_scale),
+            name_room,
+        );
         ui.painter().text(
             Pos2::new(header.min.x + 62.0, header.min.y + 54.0),
             Align2::LEFT_CENTER,
@@ -1489,7 +1694,7 @@ impl ChatApp {
             p.text,
         );
         ui.painter().text(
-            Pos2::new(header.min.x + 154.0, header.min.y + 54.0),
+            Pos2::new(picker_right - 10.0, header.min.y + 54.0),
             Align2::CENTER_CENTER,
             "▾",
             FontId::proportional(12.0 * self.font_scale),
@@ -1512,19 +1717,32 @@ impl ChatApp {
         );
 
         let icon_y = header.min.y + 54.0;
-        let icon_pts = [header.max.x - 44.0, header.max.x - 84.0, header.max.x - 124.0];
+        let icon_pts = [
+            header.max.x - 20.0,
+            header.max.x - 56.0,
+            header.max.x - 92.0,
+        ];
         icon_plus(ui.painter(), Pos2::new(icon_pts[0], icon_y), p.secondary);
         icon_menu(ui.painter(), Pos2::new(icon_pts[1], icon_y), p.secondary);
-        icon_search(ui.painter(), Pos2::new(icon_pts[2], icon_y), p.secondary, 6.0);
+        icon_search(
+            ui.painter(),
+            Pos2::new(icon_pts[2], icon_y),
+            p.secondary,
+            6.0,
+        );
         for (i, x) in icon_pts.iter().enumerate() {
-            let r = Rect::from_center_size(Pos2::new(*x, icon_y), Vec2::splat(38.0));
+            let r = Rect::from_center_size(Pos2::new(*x, icon_y), Vec2::splat(32.0));
             let resp = ui.interact(r, ui.scope_id().with(("top_icon", i)), Sense::click());
-            if i == 0 { let _ = resp.clone().on_hover_text("Add account / start chat"); }
+            if i == 0 {
+                let _ = resp.clone().on_hover_text("Add account / start chat");
+            }
             if resp.clicked() {
                 match i {
                     0 => self.new_chat_open = true,
                     1 => self.open_account_settings(ui.ctx(), false),
-                    _ => ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique("chat_search"))),
+                    _ => ui
+                        .ctx()
+                        .memory_mut(|m| m.request_focus(egui::Id::unique("chat_search"))),
                 }
             }
         }
@@ -1532,14 +1750,13 @@ impl ChatApp {
         // Only a brand-new or unlinked account waits here. Returning accounts
         // keep their chat list; this panel asks the person to scan a code.
         if self.accounts[self.account].kind.is_whatsapp() && !self.wa_paired(self.account) {
-            let body = Rect::from_min_max(
-                Pos2::new(rect.min.x, header.max.y),
-                rect.max,
-            );
+            let body = Rect::from_min_max(Pos2::new(rect.min.x, header.max.y), rect.max);
             ui.painter().rect_filled(body, 0.0, p.panel);
             let center = body.center();
-            let shield = Rect::from_center_size(center - Vec2::new(0.0, 58.0), Vec2::new(34.0, 30.0));
-            ui.painter().rect_filled(shield, CornerRadius::same(8), p.accent_soft);
+            let shield =
+                Rect::from_center_size(center - Vec2::new(0.0, 58.0), Vec2::new(34.0, 30.0));
+            ui.painter()
+                .rect_filled(shield, CornerRadius::same(8), p.accent_soft);
             ui.painter().text(
                 shield.center(),
                 Align2::CENTER_CENTER,
@@ -1583,7 +1800,8 @@ impl ChatApp {
             Pos2::new(rect.min.x + 14.0, header.max.y + 10.0),
             Pos2::new(rect.max.x - 14.0, header.max.y + 48.0),
         );
-        ui.painter().rect_filled(search_rect, CornerRadius::same(11), p.surface);
+        ui.painter()
+            .rect_filled(search_rect, CornerRadius::same(11), p.surface);
         icon_search(
             ui.painter(),
             Pos2::new(search_rect.min.x + 21.0, search_rect.center().y),
@@ -1621,18 +1839,40 @@ impl ChatApp {
         }
 
         let filter_y = search_rect.max.y + 14.0;
-        let filters = [Filter::All, Filter::Unread, Filter::Private, Filter::Favorites];
-        let filter_font = FontId::proportional(12.5 * self.font_scale);
+        let filters = [
+            Filter::All,
+            Filter::Unread,
+            Filter::Private,
+            Filter::Favorites,
+        ];
         // Measure the real labels and share whatever room the sidebar has, so
         // the last chip never reaches into the conversation pane.
-        let widths: Vec<f32> = filters
-            .iter()
-            .map(|f| text_width(ui, f.label(), filter_font.clone()) + 22.0)
-            .collect();
         let room = (rect.max.x - 14.0) - (rect.min.x + 16.0);
+        let base_font_size = 12.5 * self.font_scale;
+        let text_widths: Vec<f32> = filters
+            .iter()
+            .map(|f| text_width(ui, f.label(), FontId::proportional(base_font_size)))
+            .collect();
+        let padding = 22.0;
+        let min_gap = 2.0;
+        let gap_count = (filters.len() - 1) as f32;
+        let text_sum: f32 = text_widths.iter().sum();
+        let needed = text_sum + padding * filters.len() as f32 + min_gap * gap_count;
+        let fit = if needed > room && text_sum > 0.0 {
+            ((room - padding * filters.len() as f32 - min_gap * gap_count) / text_sum)
+                .clamp(0.72, 1.0)
+        } else {
+            1.0
+        };
+        let filter_font = FontId::proportional(base_font_size * fit);
+        let widths: Vec<f32> = text_widths.iter().map(|w| w * fit + padding).collect();
         let used: f32 = widths.iter().sum();
-        let gap = ((room - used) / (filters.len() - 1) as f32).clamp(2.0, 9.0);
-        let slack = (room - used - gap * (filters.len() - 1) as f32).max(0.0);
+        let gap = if room > used {
+            ((room - used) / gap_count).clamp(min_gap, 9.0)
+        } else {
+            0.0
+        };
+        let slack = (room - used - gap * gap_count).max(0.0);
         let mut x = rect.min.x + 16.0 + (slack * 0.5).min(8.0);
         for (f, width) in filters.iter().zip(widths) {
             let label = f.label();
@@ -1720,20 +1960,26 @@ impl ChatApp {
                         p.dim,
                     );
                     let preview_font = FontId::proportional(12.5 * self.font_scale);
-                    let badge_room = if c.unread > 0 { 46.0 } else if c.favorite { 24.0 } else { 0.0 };
+                    let badge_room = if c.unread > 0 {
+                        46.0
+                    } else if c.favorite {
+                        24.0
+                    } else {
+                        0.0
+                    };
                     // WhatsApp shows the last outgoing message's ticks before its preview.
-                    let list_status = c
-                        .messages
-                        .last()
-                        .filter(|m| m.outgoing)
-                        .map(|m| m.delivery);
+                    let list_status = c.messages.last().filter(|m| m.outgoing).map(|m| m.delivery);
                     let list_status_w = if list_status.is_some() {
                         17.0 * self.font_scale
                     } else {
                         0.0
                     };
                     let preview_x = tx + list_status_w;
-                    let preview_raw = if self.hide_previews { "Message hidden" } else { &c.preview };
+                    let preview_raw = if self.hide_previews {
+                        "Message hidden"
+                    } else {
+                        &c.preview
+                    };
                     let preview = clipped_text(
                         ui,
                         preview_raw,
@@ -1865,11 +2111,23 @@ impl ChatApp {
                 status_color,
             );
             let icons = [header.max.x - 106.0, header.max.x - 60.0];
-            icon_search(ui.painter(), Pos2::new(icons[0], header.center().y), p.secondary, 6.5);
-            icon_menu(ui.painter(), Pos2::new(icons[1], header.center().y), p.secondary);
+            icon_search(
+                ui.painter(),
+                Pos2::new(icons[0], header.center().y),
+                p.secondary,
+                6.5,
+            );
+            icon_menu(
+                ui.painter(),
+                Pos2::new(icons[1], header.center().y),
+                p.secondary,
+            );
             for (i, x) in icons.iter().enumerate() {
                 let r = Rect::from_center_size(Pos2::new(*x, header.center().y), Vec2::splat(40.0));
-                if ui.interact(r, ui.scope_id().with(("head_icon", i)), Sense::click()).clicked() {
+                if ui
+                    .interact(r, ui.scope_id().with(("head_icon", i)), Sense::click())
+                    .clicked()
+                {
                     if i == 0 {
                         self.message_search_open = !self.message_search_open;
                         if self.message_search_open {
@@ -1893,10 +2151,7 @@ impl ChatApp {
         );
 
         let composer_h = 100.0;
-        let composer = Rect::from_min_max(
-            Pos2::new(rect.min.x, rect.max.y - composer_h),
-            rect.max,
-        );
+        let composer = Rect::from_min_max(Pos2::new(rect.min.x, rect.max.y - composer_h), rect.max);
         ui.painter().rect_filled(composer, 0.0, p.chat);
         draw_rule(
             ui.painter(),
@@ -1978,9 +2233,16 @@ impl ChatApp {
             FontId::proportional(11.5 * self.font_scale),
             p.secondary,
         );
-        let close = Rect::from_center_size(Pos2::new(rect.max.x - 18.0, rect.center().y), Vec2::splat(26.0));
+        let close = Rect::from_center_size(
+            Pos2::new(rect.max.x - 18.0, rect.center().y),
+            Vec2::splat(26.0),
+        );
         if ui
-            .interact(close, ui.scope_id().with("close_message_search"), Sense::click())
+            .interact(
+                close,
+                ui.scope_id().with("close_message_search"),
+                Sense::click(),
+            )
             .clicked()
         {
             self.message_search_open = false;
@@ -1998,10 +2260,7 @@ impl ChatApp {
     fn draw_messages(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
         let max_bw = (rect.width() * 0.62).clamp(200.0, 400.0);
         let font = FontId::proportional(14.0 * self.font_scale);
-        let messages: Vec<Message> = self
-            .chat()
-            .map(|c| c.messages.clone())
-            .unwrap_or_default();
+        let messages: Vec<Message> = self.chat().map(|c| c.messages.clone()).unwrap_or_default();
         let name = self.chat.clone();
         let query = if self.message_search_open {
             self.message_search.clone()
@@ -2037,11 +2296,11 @@ impl ChatApp {
                     } else {
                         0.0
                     };
-                    let reserve =
-                        (text_width(ui, &msg.time, time_font.clone()) + status_w + 26.0)
-                            .min(max_bw - 24.0);
+                    let reserve = (text_width(ui, &msg.time, time_font.clone()) + status_w + 26.0)
+                        .min(max_bw - 24.0);
                     let (galley, bw) = ui.fonts_mut(|fonts| {
-                        let plain = fonts.layout_no_wrap(detail.body.clone(), font.clone(), text_color);
+                        let plain =
+                            fonts.layout_no_wrap(detail.body.clone(), font.clone(), text_color);
                         let plain_width = plain.rect.width();
                         if plain_width <= max_bw - reserve {
                             (plain, (plain_width + reserve).max(72.0))
@@ -2205,10 +2464,7 @@ impl ChatApp {
                     if msg.outgoing {
                         draw_status_mark(
                             &paint,
-                            Pos2::new(
-                                bubble.max.x - 10.0 - status_w * 0.5,
-                                bubble.max.y - 18.0,
-                            ),
+                            Pos2::new(bubble.max.x - 10.0 - status_w * 0.5, bubble.max.y - 18.0),
                             msg.delivery,
                             self.font_scale,
                             p,
@@ -2253,11 +2509,7 @@ impl ChatApp {
     fn draw_composer(&mut self, ui: &mut Ui, rect: Rect, p: Palette) {
         let cy = rect.min.y + 40.0;
         let icon_x = rect.min.x + 34.0;
-        icon_plus(
-            ui.painter(),
-            Pos2::new(icon_x, cy),
-            p.secondary,
-        );
+        icon_plus(ui.painter(), Pos2::new(icon_x, cy), p.secondary);
         if ui
             .interact(
                 Rect::from_center_size(Pos2::new(icon_x, cy), Vec2::splat(42.0)),
@@ -2269,13 +2521,12 @@ impl ChatApp {
             self.attach_open = !self.attach_open;
         }
         let emoji_x = rect.min.x + 74.0;
-        ui.painter().circle_stroke(
-            Pos2::new(emoji_x, cy),
-            8.0,
-            Stroke::new(1.5, p.secondary),
-        );
-        ui.painter().circle_filled(Pos2::new(emoji_x - 3.0, cy - 2.0), 1.0, p.secondary);
-        ui.painter().circle_filled(Pos2::new(emoji_x + 3.0, cy - 2.0), 1.0, p.secondary);
+        ui.painter()
+            .circle_stroke(Pos2::new(emoji_x, cy), 8.0, Stroke::new(1.5, p.secondary));
+        ui.painter()
+            .circle_filled(Pos2::new(emoji_x - 3.0, cy - 2.0), 1.0, p.secondary);
+        ui.painter()
+            .circle_filled(Pos2::new(emoji_x + 3.0, cy - 2.0), 1.0, p.secondary);
         if ui
             .interact(
                 Rect::from_center_size(Pos2::new(emoji_x, cy), Vec2::splat(38.0)),
@@ -2292,7 +2543,8 @@ impl ChatApp {
             Pos2::new(rect.min.x + 96.0, cy - 24.0),
             Pos2::new(rect.max.x - 78.0, cy + 24.0),
         );
-        ui.painter().rect_filled(input, CornerRadius::same(14), p.surface);
+        ui.painter()
+            .rect_filled(input, CornerRadius::same(14), p.surface);
         let field = input.shrink2(Vec2::new(30.0, 2.0));
         let edit = TextEdit::singleline(&mut self.draft)
             .id(egui::Id::unique("composer_text"))
@@ -2307,7 +2559,9 @@ impl ChatApp {
                 i.key_pressed(egui::Key::Enter) && ctrl,
             )
         });
-        if response.has_focus() && ((enter && self.enter_sends) || (ctrl_enter && !self.enter_sends)) {
+        if response.has_focus()
+            && ((enter && self.enter_sends) || (ctrl_enter && !self.enter_sends))
+        {
             self.send(None, None, ui.ctx());
         }
         let send_c = Pos2::new(rect.max.x - 42.0, cy);
@@ -2342,16 +2596,20 @@ impl ChatApp {
         if let Some(idx) = self.focused_message {
             let bar = Rect::from_min_max(
                 Pos2::new(rect.min.x + 12.0, rect.min.y - 46.0),
-                Pos2::new(rect.min.x + 540.0, rect.min.y - 8.0),
+                Pos2::new(
+                    (rect.max.x - 12.0).min(rect.min.x + 540.0),
+                    rect.min.y - 8.0,
+                ),
             );
-            ui.painter().rect_filled(bar, CornerRadius::same(12), p.surface_hover);
-            for (i, label) in ["Reply", "React", "Copy", "Forward", "Delete"]
-                .iter()
-                .enumerate()
-            {
+            ui.painter()
+                .rect_filled(bar, CornerRadius::same(12), p.surface_hover);
+            let labels = ["Reply", "React", "Copy", "Forward", "Delete"];
+            let item_w = ((bar.width() - 16.0) / labels.len() as f32).clamp(1.0, 74.0);
+            for (i, label) in labels.iter().enumerate() {
+                let start = bar.min.x + 8.0 + i as f32 * item_w;
                 let r = Rect::from_min_max(
-                    Pos2::new(bar.min.x + 8.0 + i as f32 * 78.0, bar.min.y + 5.0),
-                    Pos2::new(bar.min.x + 82.0 + i as f32 * 78.0, bar.max.y - 5.0),
+                    Pos2::new(start, bar.min.y + 5.0),
+                    Pos2::new(start + item_w - 4.0, bar.max.y - 5.0),
                 );
                 if ui
                     .interact(r, ui.scope_id().with(("msg_action", i)), Sense::click())
@@ -2392,7 +2650,25 @@ impl ChatApp {
     }
 
     fn message_action(&mut self, action: usize, ctx: &Context) {
-        let Some(idx) = self.focused_message else { return };
+        let Some(idx) = self.focused_message else {
+            return;
+        };
+        // Forwarding must go to a different linked WhatsApp chat. A local copy
+        // in an external-service account (or the same chat) is not a forward.
+        let forward_target = if action == 3 {
+            let current = self.account;
+            (0..self.accounts.len())
+                .skip(current + 1)
+                .chain(0..current)
+                .find(|&i| {
+                    i != current
+                        && self.accounts[i].kind.is_whatsapp()
+                        && self.wa_paired(i)
+                        && first_chat_name(&self.accounts, i).is_some()
+                })
+        } else {
+            None
+        };
         let Some(chat) = self.chat_mut() else { return };
         if idx >= chat.messages.len() {
             self.focused_message = None;
@@ -2418,14 +2694,20 @@ impl ChatApp {
             }
             3 => {
                 let msg = chat.messages[idx].clone();
-                let next = (self.account + 1) % self.accounts.len();
-                self.account = next;
-                self.chat = first_chat_name(&self.accounts, next).unwrap_or_default();
-                let target = self.chat.clone();
-                if let Some(c) = self.chat_mut() {
-                    c.messages.push(msg);
+                if msg.text.trim().is_empty() {
+                    self.notify("Only text messages can be forwarded".to_owned(), ctx);
+                } else if let Some(next) = forward_target {
+                    self.account = next;
+                    self.chat = first_chat_name(&self.accounts, next).unwrap_or_default();
+                    let target = self.chat.clone();
+                    self.send(None, Some(msg.text), ctx);
+                    self.notify(format!("Forwarded to {target}"), ctx);
+                } else {
+                    self.notify(
+                        "No other linked WhatsApp chat to forward to".to_owned(),
+                        ctx,
+                    );
                 }
-                self.notify(format!("Forwarded to {target}"), ctx);
             }
             _ => {
                 chat.messages.remove(idx);
@@ -2454,7 +2736,9 @@ impl ChatApp {
                     );
                     ui.add_space(4.0);
                     if !query.is_empty()
-                        && !EMOJI.iter().any(|(_, name, words)| emoji_matches(name, words, &query))
+                        && !EMOJI
+                            .iter()
+                            .any(|(_, name, words)| emoji_matches(name, words, &query))
                     {
                         ui.small("No emoji found. Try another word.");
                     }
@@ -2500,13 +2784,35 @@ impl ChatApp {
                         let service = self.accounts[i].kind.label();
                         let initials = self.accounts[i].initials.clone();
                         let avatar = self.accounts[i].avatar;
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(226.0, 48.0), Sense::click());
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(226.0, 48.0), Sense::click());
                         if i == self.account {
-                            ui.painter().rect_filled(r, CornerRadius::same(9), p.surface_hover);
+                            ui.painter()
+                                .rect_filled(r, CornerRadius::same(9), p.surface_hover);
                         }
-                        chip_avatar(ui.painter(), r.left_center() + Vec2::new(24.0, 0.0), 14.0, avatar, p.accent, &initials, self.font_scale);
-                        ui.painter().text(r.left_center() + Vec2::new(48.0, -8.0), Align2::LEFT_CENTER, &name, FontId::proportional(13.5 * self.font_scale), p.text);
-                        ui.painter().text(r.left_center() + Vec2::new(48.0, 10.0), Align2::LEFT_CENTER, service, FontId::proportional(11.0 * self.font_scale), p.dim);
+                        chip_avatar(
+                            ui.painter(),
+                            r.left_center() + Vec2::new(24.0, 0.0),
+                            14.0,
+                            avatar,
+                            p.accent,
+                            &initials,
+                            self.font_scale,
+                        );
+                        ui.painter().text(
+                            r.left_center() + Vec2::new(48.0, -8.0),
+                            Align2::LEFT_CENTER,
+                            &name,
+                            FontId::proportional(13.5 * self.font_scale),
+                            p.text,
+                        );
+                        ui.painter().text(
+                            r.left_center() + Vec2::new(48.0, 10.0),
+                            Align2::LEFT_CENTER,
+                            service,
+                            FontId::proportional(11.0 * self.font_scale),
+                            p.dim,
+                        );
                         if resp.clicked() {
                             self.activate_account(i);
                             close_requested = true;
@@ -2528,11 +2834,10 @@ impl ChatApp {
                         close_requested = true;
                     }
                     ui.add_space(6.0);
-                    let (add_rect, add_resp) = ui.allocate_exact_size(
-                        Vec2::new(226.0, 38.0),
-                        Sense::click(),
-                    );
-                    ui.painter().rect_filled(add_rect, CornerRadius::same(9), p.surface);
+                    let (add_rect, add_resp) =
+                        ui.allocate_exact_size(Vec2::new(226.0, 38.0), Sense::click());
+                    ui.painter()
+                        .rect_filled(add_rect, CornerRadius::same(9), p.surface);
                     ui.painter().text(
                         add_rect.center(),
                         Align2::CENTER_CENTER,
@@ -2545,11 +2850,10 @@ impl ChatApp {
                         self.open_account_settings(ctx, true);
                     }
                     ui.add_space(6.0);
-                    let (manage_rect, manage_resp) = ui.allocate_exact_size(
-                        Vec2::new(226.0, 34.0),
-                        Sense::click(),
-                    );
-                    ui.painter().rect_filled(manage_rect, CornerRadius::same(9), p.surface);
+                    let (manage_rect, manage_resp) =
+                        ui.allocate_exact_size(Vec2::new(226.0, 34.0), Sense::click());
+                    ui.painter()
+                        .rect_filled(manage_rect, CornerRadius::same(9), p.surface);
                     ui.painter().text(
                         manage_rect.center(),
                         Align2::CENTER_CENTER,
@@ -2580,9 +2884,9 @@ impl ChatApp {
             if open && !self.menu_opened_this_frame {
                 let clicked_elsewhere = ctx.input(|i| {
                     i.pointer.primary_clicked()
-                        && i.pointer.interact_pos().is_none_or(|pos| {
-                            menu_rect.is_none_or(|rect| !rect.contains(pos))
-                        })
+                        && i.pointer
+                            .interact_pos()
+                            .is_none_or(|pos| menu_rect.is_none_or(|rect| !rect.contains(pos)))
                 });
                 if clicked_elsewhere {
                     open = false;
@@ -2616,7 +2920,7 @@ impl ChatApp {
                             ui.label(format!("WhatsApp: {status}"));
                             if !paired {
                                 ui.label("Let the phone confirm this device in the main window first.");
-                                ui.small("Saved conversations stay hidden until then. A new link needs a QR scan.");
+                                ui.small("A new or unlinked account needs a QR scan before its chats appear.");
                                 return;
                             }
                             ui.separator();
@@ -2740,7 +3044,10 @@ impl ChatApp {
                     c.favorite = !c.favorite;
                 }
                 self.persist();
-                self.notify("Chat star updated — see the Favorites filter".to_owned(), ctx);
+                self.notify(
+                    "Chat star updated — see the Favorites filter".to_owned(),
+                    ctx,
+                );
             }
             if save {
                 self.save_chat(ctx, false);
@@ -2771,26 +3078,78 @@ impl ChatApp {
         let center = rect.center();
         let initials = self.accounts[ai].initials.clone();
         let avatar = self.accounts[ai].avatar;
-        chip_avatar(ui.painter(), center + Vec2::new(0.0, -96.0), 30.0, avatar, p.accent, &initials, self.font_scale);
-        ui.painter().text(center + Vec2::new(0.0,-46.0), Align2::CENTER_CENTER, service, FontId::proportional(26.0*self.font_scale), p.accent);
-        ui.painter().text(center + Vec2::new(0.0,-12.0), Align2::CENTER_CENTER, &self.accounts[ai].name, FontId::proportional(16.0*self.font_scale), p.text);
-        ui.painter().text(center + Vec2::new(0.0,20.0), Align2::CENTER_CENTER, "Messages stay in this service's own window.", FontId::proportional(13.0*self.font_scale), p.secondary);
-        ui.painter().text(center + Vec2::new(0.0,44.0), Align2::CENTER_CENTER, &url, FontId::proportional(11.0*self.font_scale), p.dim);
+        chip_avatar(
+            ui.painter(),
+            center + Vec2::new(0.0, -96.0),
+            30.0,
+            avatar,
+            p.accent,
+            &initials,
+            self.font_scale,
+        );
+        ui.painter().text(
+            center + Vec2::new(0.0, -46.0),
+            Align2::CENTER_CENTER,
+            service,
+            FontId::proportional(26.0 * self.font_scale),
+            p.accent,
+        );
+        ui.painter().text(
+            center + Vec2::new(0.0, -12.0),
+            Align2::CENTER_CENTER,
+            &self.accounts[ai].name,
+            FontId::proportional(16.0 * self.font_scale),
+            p.text,
+        );
+        ui.painter().text(
+            center + Vec2::new(0.0, 20.0),
+            Align2::CENTER_CENTER,
+            "Messages stay in this service's own window.",
+            FontId::proportional(13.0 * self.font_scale),
+            p.secondary,
+        );
+        ui.painter().text(
+            center + Vec2::new(0.0, 44.0),
+            Align2::CENTER_CENTER,
+            &url,
+            FontId::proportional(11.0 * self.font_scale),
+            p.dim,
+        );
         let button_label = format!("Open {}", service);
         let button_w = (button_label.chars().count() as f32 * 8.0 + 64.0).max(220.0);
-        let btn = Rect::from_center_size(center + Vec2::new(0.0,94.0), Vec2::new(button_w,44.0));
-        let resp = ui.interact(btn, ui.scope_id().with(("open_service",ai)), Sense::click());
-        let fill = if resp.hovered() { p.accent_soft } else { p.surface_hover };
+        let btn = Rect::from_center_size(center + Vec2::new(0.0, 94.0), Vec2::new(button_w, 44.0));
+        let resp = ui.interact(
+            btn,
+            ui.scope_id().with(("open_service", ai)),
+            Sense::click(),
+        );
+        let fill = if resp.hovered() {
+            p.accent_soft
+        } else {
+            p.surface_hover
+        };
         ui.painter().rect_filled(btn, CornerRadius::same(12), fill);
-        ui.painter().text(btn.center(), Align2::CENTER_CENTER, &button_label, FontId::proportional(14.0*self.font_scale), p.text);
+        ui.painter().text(
+            btn.center(),
+            Align2::CENTER_CENTER,
+            &button_label,
+            FontId::proportional(14.0 * self.font_scale),
+            p.text,
+        );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.clicked() {
             self.open_external_window(ai, ui.ctx());
         }
-        let hint = Rect::from_center_size(center + Vec2::new(0.0,140.0), Vec2::new(400.0,24.0));
-        ui.painter().text(hint.center(), Align2::CENTER_CENTER, "Add more services from Accounts settings.", FontId::proportional(11.0*self.font_scale), p.dim);
+        let hint = Rect::from_center_size(center + Vec2::new(0.0, 140.0), Vec2::new(400.0, 24.0));
+        ui.painter().text(
+            hint.center(),
+            Align2::CENTER_CENTER,
+            "Add more services from Accounts settings.",
+            FontId::proportional(11.0 * self.font_scale),
+            p.dim,
+        );
     }
 
     fn open_external_window(&mut self, ai: usize, ctx: &Context) {
@@ -2799,8 +3158,10 @@ impl ChatApp {
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(&url).spawn();
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd").args(["/C","start","", &url]).spawn();
-        #[cfg(all(not(target_os="macos"), not(target_os="windows")))]
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &url])
+            .spawn();
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
         let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
         self.notify(format!("Opened {name}"), ctx);
     }
@@ -2913,7 +3274,7 @@ impl ChatApp {
                             SettingsPage::Accounts => {
                                 ui.label("Accounts");
                                 ui.small("Add WhatsApp, Signal, Telegram, Instagram, Messenger or Teams accounts, then rename, colour, mute, reorder or set a quick pick.");
-                                ui.small("WhatsApp accounts require a fresh QR scan each launch; no saved chats are loaded before it.");
+                                ui.small("Confirmed WhatsApp accounts reopen their saved chats. Only new or unlinked accounts scan a QR code.");
                                 ui.add_space(8.0);
 
                                 let swatches: [(Color32, &str); 6] = [
@@ -3035,6 +3396,9 @@ impl ChatApp {
                                     self.persist();
                                 }
                                 if let Some(i) = remove_idx {
+                                    if let Some(wa) = self.wa_accounts.get(i).and_then(|w| w.as_ref()) {
+                                        wa.wa.forget();
+                                    }
                                     self.accounts.remove(i);
                                     if i < self.wa_accounts.len() { self.wa_accounts.remove(i); }
                                     if self.rename_account == Some(i) { self.rename_account = None; }
@@ -3157,7 +3521,7 @@ impl ChatApp {
                             }
                             SettingsPage::Notifications => {
                                 ui.checkbox(&mut self.notifications, "Show in-app notifications");
-                                ui.checkbox(&mut self.sound, "Play sounds for new messages");
+                                ui.checkbox(&mut self.sound, "Play a short sound for incoming messages");
                                 ui.label("Desktop system notifications need an OS integration.");
                             }
                             SettingsPage::Advanced => {
@@ -3194,36 +3558,39 @@ impl ChatApp {
     fn draw_lock(&mut self, ui: &mut Ui) {
         let p = self.p();
         {
-                let r = ui.available_rect_before_wrap();
-                ui.painter().rect_filled(r, 0.0, p.window);
-                let card = Rect::from_center_size(r.center(), Vec2::new(340.0, 220.0));
-                ui.painter().rect_filled(card, CornerRadius::same(16), p.panel);
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(card.shrink(28.0))
-                        .layout(Layout::top_down(Align::Center)),
-                );
-                child.add_space(8.0);
-                child.label(RichText::new("Locked").heading().color(p.text));
-                child.add_space(10.0);
-                let edit = TextEdit::singleline(&mut self.passcode)
-                    .password(true)
-                    .hint_text("4-digit code")
-                    .desired_width(220.0);
-                child.add(edit);
-                if child.button("Unlock").clicked() {
-                    if self.passcode == "1234" {
-                        self.locked = false;
-                        self.passcode.clear();
-                    } else {
-                        self.passcode.clear();
-                    }
+            let r = ui.available_rect_before_wrap();
+            ui.painter().rect_filled(r, 0.0, p.window);
+            let card = Rect::from_center_size(r.center(), Vec2::new(340.0, 220.0));
+            ui.painter()
+                .rect_filled(card, CornerRadius::same(16), p.panel);
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(card.shrink(28.0))
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            child.add_space(8.0);
+            child.label(RichText::new("Locked").heading().color(p.text));
+            child.add_space(10.0);
+            let edit = TextEdit::singleline(&mut self.passcode)
+                .password(true)
+                .hint_text("4-digit code")
+                .desired_width(220.0);
+            child.add(edit);
+            if child.button("Unlock").clicked() {
+                if self.passcode == "1234" {
+                    self.locked = false;
+                    self.passcode.clear();
+                } else {
+                    self.passcode.clear();
                 }
+            }
         }
     }
 
     fn draw_toast(&mut self, ctx: &Context, p: Palette) {
-        let Some((text, at)) = self.toast.clone() else { return };
+        let Some((text, at)) = self.toast.clone() else {
+            return;
+        };
         let now = ctx.input(|i| i.time);
         if now - at > 2.6 {
             self.toast = None;
@@ -3277,13 +3644,7 @@ fn status_width(delivery: Delivery, scale: f32) -> f32 {
     }
 }
 
-fn draw_check(
-    painter: &egui::Painter,
-    center: Pos2,
-    offset: f32,
-    color: Color32,
-    scale: f32,
-) {
+fn draw_check(painter: &egui::Painter, center: Pos2, offset: f32, color: Color32, scale: f32) {
     // Drawn rather than typed so the marks stay clear at every font scale.
     let stroke = Stroke::new(2.0 * scale, color);
     painter.line_segment(
@@ -3378,6 +3739,66 @@ fn message_detail(msg: &Message) -> Detail {
             extra_height: 0.0,
             top_offset: 0.0,
         },
+    }
+}
+
+/// Play a short local chime for a new incoming message. The tone is generated
+/// once into the app's data folder; no network or extra dependency is needed.
+fn play_message_sound() {
+    const SAMPLE_RATE: u32 = 22_050;
+    const DURATION_MS: u32 = 140;
+    let path = state::data_dir().join("message.wav");
+    if !path.exists() {
+        let samples = SAMPLE_RATE * DURATION_MS / 1000;
+        let mut pcm = Vec::with_capacity(samples as usize * 2);
+        for i in 0..samples {
+            let seconds = i as f32 / SAMPLE_RATE as f32;
+            let envelope = 1.0 - seconds / (DURATION_MS as f32 / 1000.0);
+            let tone = (seconds * 2.0 * std::f32::consts::PI * 880.0).sin();
+            let value = (tone * envelope * 0.22 * i16::MAX as f32) as i16;
+            pcm.extend_from_slice(&value.to_le_bytes());
+        }
+        let data_len = pcm.len() as u32;
+        let mut wav = Vec::with_capacity(44 + pcm.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, wav);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "(New-Object Media.SoundPlayer '{}').PlaySync()",
+            path.to_string_lossy().replace('\'', "''")
+        );
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-Command", &script]);
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let _ = command.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("afplay").arg(&path).spawn();
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if Command::new("paplay").arg(&path).spawn().is_err() {
+            let _ = Command::new("aplay").arg(&path).spawn();
+        }
     }
 }
 
@@ -3528,11 +3949,7 @@ fn chip_avatar(
         FontId::proportional(11.0 * scale.min(1.1)),
         Color32::from_rgb(0xf2, 0xf6, 0xf7),
     );
-    painter.circle_filled(
-        center + Vec2::new(r * 0.72, r * 0.72),
-        4.0,
-        badge,
-    );
+    painter.circle_filled(center + Vec2::new(r * 0.72, r * 0.72), 4.0, badge);
 }
 
 fn icon_plus(painter: &egui::Painter, c: Pos2, color: Color32) {
@@ -3558,7 +3975,10 @@ fn icon_menu(painter: &egui::Painter, c: Pos2, color: Color32) {
 fn icon_search(painter: &egui::Painter, c: Pos2, color: Color32, r: f32) {
     painter.circle_stroke(c, r, Stroke::new(1.4, color));
     painter.line_segment(
-        [c + Vec2::new(r * 0.7, r * 0.7), c + Vec2::new(r * 1.5, r * 1.5)],
+        [
+            c + Vec2::new(r * 0.7, r * 0.7),
+            c + Vec2::new(r * 1.5, r * 1.5),
+        ],
         Stroke::new(1.5, color),
     );
 }
@@ -3661,11 +4081,8 @@ mod tests {
 
     #[test]
     fn startup_opens_whatsapp_before_other_services() {
-        let telegram = data::external_account(
-            data::AccountKind::Telegram,
-            0,
-            "https://example.invalid/",
-        );
+        let telegram =
+            data::external_account(data::AccountKind::Telegram, 0, "https://example.invalid/");
         let whatsapp = data::empty_whatsapp_account(1);
         let accounts = vec![telegram, whatsapp];
         assert_eq!(ChatApp::startup_account(&accounts, |_| false), 1);
