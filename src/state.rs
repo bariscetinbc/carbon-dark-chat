@@ -138,11 +138,11 @@ pub fn serialize(accounts: &[Account], display_name: &str) -> String {
                         ("L", format!("\t{}\t{}", esc(title), esc(subtitle)))
                     }
                 };
-                // M3 adds the real timestamp after the attachment fields, so
-                // chat order and receipt matching survive a restart. Older M2
-                // lines are still read with a zero timestamp.
+                // M4 adds the edited/revoked marks after the timestamp so an
+                // edit or a delete for everyone survives a restart. Older M3,
+                // M2 and M lines are still read with both marks cleared.
                 out.push_str(&format!(
-                    "M3\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "M4\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     flag(msg.outgoing),
                     esc(&msg.text),
                     esc(&msg.time),
@@ -152,7 +152,9 @@ pub fn serialize(accounts: &[Account], display_name: &str) -> String {
                     esc(&msg.id),
                     kind,
                     extra,
-                    msg.timestamp
+                    msg.timestamp,
+                    flag(msg.edited),
+                    flag(msg.deleted)
                 ));
             }
         }
@@ -275,13 +277,20 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 peer_id: if peer.is_empty() { None } else { Some(peer) },
                 messages: Vec::new(),
             });
-        } else if line.starts_with("M3\t") || line.starts_with("M2\t") || line.starts_with("M\t") {
-            let modern = line.starts_with("M3\t") || line.starts_with("M2\t");
-            let with_time = line.starts_with("M3\t");
+        } else if line.starts_with("M4\t")
+            || line.starts_with("M3\t")
+            || line.starts_with("M2\t")
+            || line.starts_with("M\t")
+        {
+            let with_flags = line.starts_with("M4\t");
+            let modern = with_flags || line.starts_with("M3\t") || line.starts_with("M2\t");
+            let with_time = with_flags || line.starts_with("M3\t");
             let rest = line
-                .strip_prefix(if with_time {
+                .strip_prefix(if with_flags {
+                    "M4\t"
+                } else if line.starts_with("M3\t") {
                     "M3\t"
-                } else if modern {
+                } else if line.starts_with("M2\t") {
                     "M2\t"
                 } else {
                     "M\t"
@@ -289,7 +298,7 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 .unwrap_or("");
             let f: Vec<&str> = rest.split('\t').collect();
             let minimum = if modern { 9 } else { 8 };
-            if f.len() < minimum {
+            if f.len() < minimum || (with_flags && f.len() < 11) {
                 continue;
             }
             let some = |i: usize| -> Option<String> { f.get(i).map(|v| unesc(v)) };
@@ -322,7 +331,9 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 outgoing: parse_flag(f.first()),
                 text: unesc(f[1]),
                 time: unesc(f[2]),
-                timestamp: if with_time {
+                timestamp: if with_flags {
+                    f.get(f.len() - 3).and_then(|v| v.parse().ok()).unwrap_or(0)
+                } else if with_time {
                     f.last().and_then(|v| v.parse().ok()).unwrap_or(0)
                 } else {
                     0
@@ -341,6 +352,8 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 },
                 reply: if reply.is_empty() { None } else { Some(reply) },
                 kind,
+                edited: with_flags && parse_flag(f.get(f.len() - 2)),
+                deleted: with_flags && parse_flag(f.last()),
                 born: 0.0,
             };
             if let Some(chat) = accounts.last_mut().and_then(|a| a.chats.last_mut()) {
@@ -446,6 +459,31 @@ mod tests {
         assert_eq!(row.timestamp, 1_732_891_200);
         assert_eq!(row.delivery, Delivery::Read);
         assert_eq!(row.id, "abc123");
+    }
+
+    #[test]
+    fn edits_and_revokes_survive_save_and_load() {
+        let mut account = crate::data::empty_whatsapp_account(0);
+        let mut chat = Chat::whatsapp("Ada", "905337248863@s.whatsapp.net");
+        let mut edited = Message::text("hello revised", "10:20 AM", true);
+        edited.id = "edit123".to_owned();
+        edited.timestamp = 1_732_891_200;
+        edited.edited = true;
+        let mut revoked = Message::text("This message was deleted", "10:21 AM", true);
+        revoked.id = "revoke123".to_owned();
+        revoked.timestamp = 1_732_891_260;
+        revoked.deleted = true;
+        chat.messages.push(edited);
+        chat.messages.push(revoked);
+        account.chats.push(chat);
+
+        let loaded = parse(&serialize(&[account], "You")).expect("saved state should parse");
+        let rows = &loaded.accounts[0].chats[0].messages;
+        assert_eq!(rows[0].text, "hello revised");
+        assert!(rows[0].edited);
+        assert_eq!(rows[1].text, "This message was deleted");
+        assert!(rows[1].deleted);
+        assert_eq!(rows[1].timestamp, 1_732_891_260);
     }
 
     #[test]

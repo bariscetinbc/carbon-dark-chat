@@ -13,6 +13,7 @@ use whatsapp_rust::types::presence::ReceiptType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::ChatActivity;
+use whatsapp_rust::{EditOptions, RevokeType};
 
 #[derive(Clone, Debug)]
 pub struct WaMessage {
@@ -59,6 +60,27 @@ pub enum UiEvent {
     SendFailed {
         local_id: String,
         error: String,
+    },
+    /// The phone accepted an edit of a message we sent; the UI applies the
+    /// new text only after this confirmation.
+    MessageEdited {
+        chat: String,
+        id: String,
+        text: String,
+    },
+    /// The phone accepted a revoke of a message we sent.
+    MessageRevoked {
+        chat: String,
+        id: String,
+    },
+    /// An edit or revoke request failed, so the local row and any
+    /// attempted wording must be restored for a retry.
+    ChangeFailed {
+        chat: String,
+        id: String,
+        action: String,
+        error: String,
+        attempted_text: Option<String>,
     },
     Receipt {
         chat: String,
@@ -184,11 +206,12 @@ impl WhatsApp {
     /// Send a plain text message to a real WhatsApp chat. `local_id` comes
     /// from the UI so the echoed message and the phone's receipt refer to the
     /// same row even when identical texts arrive within one minute.
-    pub fn send(&self, jid: &str, text: &str, local_id: &str) -> Result<(), String> {
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| "WhatsApp is not available".to_owned())?;
+    fn connection(&self) -> Result<(Arc<tokio::runtime::Runtime>, Arc<Client>), String> {
+        let runtime = Arc::clone(
+            self.runtime
+                .as_ref()
+                .ok_or_else(|| "WhatsApp is not available".to_owned())?,
+        );
         let client = self
             .client
             .as_ref()
@@ -197,6 +220,11 @@ impl WhatsApp {
             .unwrap()
             .clone()
             .ok_or_else(|| "WhatsApp is not connected yet".to_owned())?;
+        Ok((runtime, client))
+    }
+
+    pub fn send(&self, jid: &str, text: &str, local_id: &str) -> Result<(), String> {
+        let (runtime, client) = self.connection()?;
         let to: Jid = jid
             .parse()
             .map_err(|_| format!("{jid} is not a WhatsApp address"))?;
@@ -217,6 +245,89 @@ impl WhatsApp {
                     let _ = reporter.send(UiEvent::SendFailed {
                         local_id: local,
                         error: err.to_string(),
+                    });
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Change the text of a message already sent, for everyone in the chat.
+    /// The id must be the phone's real message id, not a local placeholder.
+    pub fn edit(&self, jid: &str, id: &str, text: &str) -> Result<(), String> {
+        let (runtime, client) = self.connection()?;
+        if id.is_empty() || id.starts_with("local-") {
+            return Err("Wait for the phone to confirm this message first".to_owned());
+        }
+        let to: Jid = jid
+            .parse()
+            .map_err(|_| format!("{jid} is not a WhatsApp address"))?;
+        let reporter = self.ui.clone();
+        let chat = jid.to_owned();
+        let message_id = id.to_owned();
+        let new_text = text.to_owned();
+        runtime.spawn(async move {
+            match client
+                .edit_message_raw(
+                    to,
+                    message_id.clone(),
+                    wa::Message::text(&new_text),
+                    EditOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = reporter.send(UiEvent::MessageEdited {
+                        chat,
+                        id: message_id,
+                        text: new_text,
+                    });
+                }
+                Err(err) => {
+                    let _ = reporter.send(UiEvent::ChangeFailed {
+                        chat,
+                        id: message_id,
+                        action: "edit".to_owned(),
+                        error: err.to_string(),
+                        attempted_text: Some(new_text),
+                    });
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Revoke a message we sent, so the phone shows "This message was deleted"
+    /// for everyone instead of merely hiding the row in this window.
+    pub fn revoke(&self, jid: &str, id: &str) -> Result<(), String> {
+        let (runtime, client) = self.connection()?;
+        if id.is_empty() || id.starts_with("local-") {
+            return Err("Wait for the phone to confirm this message first".to_owned());
+        }
+        let to: Jid = jid
+            .parse()
+            .map_err(|_| format!("{jid} is not a WhatsApp address"))?;
+        let reporter = self.ui.clone();
+        let chat = jid.to_owned();
+        let message_id = id.to_owned();
+        runtime.spawn(async move {
+            match client
+                .revoke_message_raw(to, message_id.clone(), RevokeType::Sender)
+                .await
+            {
+                Ok(_) => {
+                    let _ = reporter.send(UiEvent::MessageRevoked {
+                        chat,
+                        id: message_id,
+                    });
+                }
+                Err(err) => {
+                    let _ = reporter.send(UiEvent::ChangeFailed {
+                        chat,
+                        id: message_id,
+                        action: "delete".to_owned(),
+                        error: err.to_string(),
+                        attempted_text: None,
                     });
                 }
             }

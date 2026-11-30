@@ -16,14 +16,14 @@ Ready-to-run files are attached to the [latest release](https://github.com/baris
 
 The Mac builds are ad-hoc signed, not notarized. If macOS blocks the first open, right-click the app and choose **Open**.
 
-Version 1.0.1 is tagged as `v1.0.1`; the first 1.0 release is `v1.0.0`. To make another release, push a tag starting with `v` (for example `v1.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
+Version 1.0.2 is tagged as `v1.0.2`; earlier releases are `v1.0.1` and `v1.0.0`. To make another release, push a tag starting with `v` (for example `v1.1.0`). GitHub builds all four downloads and attaches them to that release automatically.
 
 ## Features
 
 - Near-black and AMOLED dark themes with teal accents and roomy, soft controls
 - QR linking with a real companion connection and text messages sent back to the phone
 - Several saved accounts, an account switcher, search and chat filters
-- Message delivery marks, replies, reactions, copy, forward and delete
+- Message delivery marks, replies, reactions, copy, forward, and editing or deleting messages you sent
 - A searchable emoji picker that stays open while you choose, and faint chat wallpaper doodles
 - Find in the open chat (`Ctrl+F`), chat search (`Ctrl+K`), new chat (`Ctrl+N`) and Settings (`Ctrl+S`) shortcuts
 - Star a chat for the Favorites filter, copy its history or save it as a text file

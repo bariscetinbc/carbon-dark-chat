@@ -42,6 +42,17 @@ impl SettingsPage {
             Self::Advanced => "Advanced",
         }
     }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Appearance => "Colours, spacing and text size",
+            Self::Accounts => "People and services in this window",
+            Self::Chats => "How conversations look and behave",
+            Self::Privacy => "Locking and linking",
+            Self::Notifications => "What tells you a message arrived",
+            Self::Advanced => "Data, shortcuts and details",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -87,6 +98,9 @@ struct ChatApp {
     adding_whatsapp: Option<usize>,
     menu_opened_this_frame: bool,
     focused_message: Option<usize>,
+    /// A sent message whose text is being changed. The composer becomes the
+    /// edit box; saving sends a WhatsApp edit instead of a new message.
+    editing_message: Option<usize>,
     playing_voice: Option<usize>,
     hide_previews: bool,
     notifications: bool,
@@ -236,6 +250,7 @@ impl ChatApp {
             adding_whatsapp: None,
             menu_opened_this_frame: false,
             focused_message: None,
+            editing_message: None,
             playing_voice: None,
             hide_previews: prefs.hide_previews,
             notifications: prefs.notifications,
@@ -454,6 +469,8 @@ impl ChatApp {
             self.chat.clear();
         }
         self.focused_message = None;
+        self.editing_message = None;
+        self.draft.clear();
         self.playing_voice = None;
         self.typing = None;
     }
@@ -477,6 +494,8 @@ impl ChatApp {
         self.chat = self.accounts[account].chats[idx].name.clone();
         self.accounts[account].chats[idx].unread = 0;
         self.focused_message = None;
+        self.editing_message = None;
+        self.draft.clear();
         self.persist();
     }
 
@@ -805,6 +824,86 @@ impl ChatApp {
                         }
                         self.notify(format!("Not sent: {error}"), ctx);
                         changed = true;
+                    }
+                    UiEvent::MessageEdited { chat, id, text } => {
+                        // Apply only after the phone accepts the edit. A later
+                        // history echo of the original text cannot undo it.
+                        for c in &mut self.accounts[ai].chats {
+                            if c.peer_id.as_deref() != Some(chat.as_str()) {
+                                continue;
+                            }
+                            if let Some(row) =
+                                c.messages.iter_mut().find(|m| same_message_id(&m.id, &id))
+                            {
+                                // A late edit echo must not resurrect a revoked row.
+                                if !row.deleted {
+                                    row.text = text.clone();
+                                    row.edited = true;
+                                }
+                            }
+                            if c.messages
+                                .last()
+                                .is_some_and(|m| same_message_id(&m.id, &id) && !m.deleted)
+                            {
+                                c.preview = text.clone();
+                            }
+                        }
+                        self.notify("Message edited for everyone".to_owned(), ctx);
+                        changed = true;
+                    }
+                    UiEvent::MessageRevoked { chat, id } => {
+                        for c in &mut self.accounts[ai].chats {
+                            if c.peer_id.as_deref() != Some(chat.as_str()) {
+                                continue;
+                            }
+                            if let Some(row) =
+                                c.messages.iter_mut().find(|m| same_message_id(&m.id, &id))
+                            {
+                                row.text = "This message was deleted".to_owned();
+                                row.deleted = true;
+                                row.reaction = None;
+                            }
+                            if c.messages
+                                .last()
+                                .is_some_and(|m| same_message_id(&m.id, &id))
+                            {
+                                c.preview = "This message was deleted".to_owned();
+                            }
+                        }
+                        self.notify("Message deleted for everyone".to_owned(), ctx);
+                        changed = true;
+                    }
+                    UiEvent::ChangeFailed {
+                        chat,
+                        id,
+                        action,
+                        error,
+                        attempted_text,
+                    } => {
+                        if action == "edit" {
+                            // Restore the wording the person actually typed, not the
+                            // old row text, so a failed edit can be retried.
+                            let restore = self.accounts[ai]
+                                .chats
+                                .iter()
+                                .find(|c| c.peer_id.as_deref() == Some(chat.as_str()))
+                                .and_then(|c| {
+                                    c.messages
+                                        .iter()
+                                        .position(|m| same_message_id(&m.id, &id))
+                                        .map(|row| {
+                                            (c.name.clone(), row, c.messages[row].text.clone())
+                                        })
+                                });
+                            if let Some((name, row, original)) = restore {
+                                self.account = ai;
+                                self.chat = name;
+                                self.draft = attempted_text.unwrap_or(original);
+                                self.editing_message = Some(row);
+                                self.focused_message = Some(row);
+                            }
+                        }
+                        self.notify(format!("Could not {action}: {error}"), ctx);
                     }
                     UiEvent::Receipt {
                         chat,
@@ -1294,6 +1393,8 @@ impl ChatApp {
         self.session_active = true;
         self.account_menu = false;
         self.focused_message = None;
+        self.editing_message = None;
+        self.draft.clear();
     }
 
     fn add_whatsapp_account(&mut self, name: &str, ctx: &Context) {
@@ -1403,6 +1504,9 @@ impl ChatApp {
 
     fn dismiss_overlays(&mut self, ctx: &Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.editing_message.take().is_some() {
+                self.draft.clear();
+            }
             self.account_menu = false;
             self.new_chat_open = false;
             self.attach_open = false;
@@ -1460,7 +1564,10 @@ impl ChatApp {
     }
 
     fn send(&mut self, kind: Option<MessageKind>, text: Option<String>, ctx: &Context) {
-        let body = text.unwrap_or_else(|| self.draft.trim().to_owned());
+        let body = text
+            .as_deref()
+            .unwrap_or_else(|| self.draft.trim())
+            .to_owned();
         if body.is_empty() && kind.is_none() {
             return;
         }
@@ -1481,6 +1588,56 @@ impl ChatApp {
         if !self.wa_paired(ai) {
             self.notify("Scan the QR code before sending messages".to_owned(), ctx);
             return;
+        }
+        // The composer doubles as the edit box: pressing Enter after choosing
+        // Edit changes the sent message instead of adding a new one.
+        if text.is_none() && kind.is_none() {
+            if let Some(idx) = self.editing_message {
+                let (jid, id) = match self.chat() {
+                    Some(chat) => {
+                        let msg = chat.messages.get(idx);
+                        (
+                            chat.peer_id.clone(),
+                            msg.filter(|m| m.outgoing && !m.deleted)
+                                .map(|m| m.id.clone()),
+                        )
+                    }
+                    None => (None, None),
+                };
+                let Some(id) = id else {
+                    self.editing_message = None;
+                    self.notify("That message is no longer in this chat".to_owned(), ctx);
+                    return;
+                };
+                if id.is_empty() || id.starts_with("local-") {
+                    self.notify(
+                        "Wait for the phone to confirm this message first".to_owned(),
+                        ctx,
+                    );
+                    return;
+                }
+                let Some(jid) = jid else {
+                    self.notify("Select a WhatsApp chat to edit messages".to_owned(), ctx);
+                    return;
+                };
+                let result = self
+                    .wa_accounts
+                    .get(ai)
+                    .and_then(|w| w.as_ref())
+                    .ok_or_else(|| "WhatsApp is not available".to_owned())
+                    .and_then(|wa| wa.wa.edit(&jid, &id, &body));
+                match result {
+                    Ok(()) => {
+                        self.draft.clear();
+                        self.editing_message = None;
+                        self.focused_message = None;
+                        self.persist();
+                        self.notify("Saving edit…".to_owned(), ctx);
+                    }
+                    Err(err) => self.notify(format!("Could not edit: {err}"), ctx),
+                }
+                return;
+            }
         }
         let kind = kind.unwrap_or(MessageKind::Text);
         let time = chrono_like_time();
@@ -1523,6 +1680,7 @@ impl ChatApp {
         }
         self.draft.clear();
         self.focused_message = None;
+        self.editing_message = None;
         self.attach_open = false;
         self.persist();
         if self.notifications {
@@ -1723,7 +1881,12 @@ impl ChatApp {
             header.max.x - 92.0,
         ];
         icon_plus(ui.painter(), Pos2::new(icon_pts[0], icon_y), p.secondary);
-        icon_menu(ui.painter(), Pos2::new(icon_pts[1], icon_y), p.secondary);
+        icon_settings(
+            ui.painter(),
+            Pos2::new(icon_pts[1], icon_y),
+            p.secondary,
+            1.0,
+        );
         icon_search(
             ui.painter(),
             Pos2::new(icon_pts[2], icon_y),
@@ -1735,6 +1898,10 @@ impl ChatApp {
             let resp = ui.interact(r, ui.scope_id().with(("top_icon", i)), Sense::click());
             if i == 0 {
                 let _ = resp.clone().on_hover_text("Add account / start chat");
+            } else if i == 1 {
+                let _ = resp.clone().on_hover_text("Settings");
+            } else {
+                let _ = resp.clone().on_hover_text("Search chats");
             }
             if resp.clicked() {
                 match i {
@@ -2030,6 +2197,8 @@ impl ChatApp {
                         self.account = ai;
                         self.chat = c.name.clone();
                         self.focused_message = None;
+                        self.editing_message = None;
+                        self.draft.clear();
                         if let Some(chat) = self.chat_mut() {
                             chat.unread = 0;
                         }
@@ -2296,8 +2465,14 @@ impl ChatApp {
                     } else {
                         0.0
                     };
-                    let reserve = (text_width(ui, &msg.time, time_font.clone()) + status_w + 26.0)
-                        .min(max_bw - 24.0);
+                    let time_w = text_width(ui, &msg.time, time_font.clone());
+                    let edited_font = FontId::proportional(9.5 * self.font_scale);
+                    let edited_w = if msg.edited && !msg.deleted {
+                        text_width(ui, "Edited", edited_font.clone()) + 8.0
+                    } else {
+                        0.0
+                    };
+                    let reserve = (time_w + status_w + edited_w + 26.0).min(max_bw - 24.0);
                     let (galley, bw) = ui.fonts_mut(|fonts| {
                         let plain =
                             fonts.layout_no_wrap(detail.body.clone(), font.clone(), text_color);
@@ -2461,6 +2636,15 @@ impl ChatApp {
                         time_font,
                         p.dim,
                     );
+                    if msg.edited && !msg.deleted {
+                        paint.text(
+                            Pos2::new(bubble.max.x - 18.0 - status_w - time_w, bubble.max.y - 18.0),
+                            Align2::RIGHT_CENTER,
+                            "Edited",
+                            edited_font,
+                            p.dim,
+                        );
+                    }
                     if msg.outgoing {
                         draw_status_mark(
                             &paint,
@@ -2548,7 +2732,11 @@ impl ChatApp {
         let field = input.shrink2(Vec2::new(30.0, 2.0));
         let edit = TextEdit::singleline(&mut self.draft)
             .id(egui::Id::unique("composer_text"))
-            .hint_text("Type a message")
+            .hint_text(if self.editing_message.is_some() {
+                "Edit this message, then press Enter to save"
+            } else {
+                "Type a message"
+            })
             .frame(Frame::NONE)
             .text_color(p.text);
         let response = ui.put(field, edit);
@@ -2588,7 +2776,11 @@ impl ChatApp {
         ui.painter().text(
             Pos2::new(rect.min.x + 96.0, rect.min.y + 80.0),
             Align2::LEFT_CENTER,
-            "Enter sends  ·  Ctrl+F find in chat  ·  Ctrl+N new chat  ·  Ctrl+S settings",
+            if self.editing_message.is_some() {
+                "Enter saves the edit  ·  Esc cancels  ·  Ctrl+F find in chat"
+            } else {
+                "Enter sends  ·  Ctrl+F find in chat  ·  Ctrl+N new chat  ·  Ctrl+S settings"
+            },
             FontId::proportional(10.5 * self.font_scale),
             p.dim,
         );
@@ -2603,8 +2795,12 @@ impl ChatApp {
             );
             ui.painter()
                 .rect_filled(bar, CornerRadius::same(12), p.surface_hover);
-            let labels = ["Reply", "React", "Copy", "Forward", "Delete"];
-            let item_w = ((bar.width() - 16.0) / labels.len() as f32).clamp(1.0, 74.0);
+            let outgoing = self
+                .chat()
+                .and_then(|chat| chat.messages.get(idx))
+                .is_some_and(|message| message.outgoing);
+            let labels = message_action_labels(outgoing);
+            let item_w = ((bar.width() - 16.0) / labels.len() as f32).clamp(1.0, 64.0);
             for (i, label) in labels.iter().enumerate() {
                 let start = bar.min.x + 8.0 + i as f32 * item_w;
                 let r = Rect::from_min_max(
@@ -2653,9 +2849,20 @@ impl ChatApp {
         let Some(idx) = self.focused_message else {
             return;
         };
+        let Some(snapshot) = self.chat().cloned() else {
+            return;
+        };
+        let Some(msg) = snapshot.messages.get(idx).cloned() else {
+            self.focused_message = None;
+            return;
+        };
+        let labels = message_action_labels(msg.outgoing);
+        let Some(label) = labels.get(action).copied() else {
+            return;
+        };
         // Forwarding must go to a different linked WhatsApp chat. A local copy
         // in an external-service account (or the same chat) is not a forward.
-        let forward_target = if action == 3 {
+        let forward_target = if label == "Forward" {
             let current = self.account;
             (0..self.accounts.len())
                 .skip(current + 1)
@@ -2669,31 +2876,26 @@ impl ChatApp {
         } else {
             None
         };
-        let Some(chat) = self.chat_mut() else { return };
-        if idx >= chat.messages.len() {
-            self.focused_message = None;
-            return;
-        }
-        match action {
-            0 => {
-                let text = chat.messages[idx].text.clone();
-                self.draft = format!("> {}\n", text.chars().take(48).collect::<String>());
+        match label {
+            "Reply" => {
+                self.draft = format!("> {}\n", msg.text.chars().take(48).collect::<String>());
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique("composer_text")));
             }
-            1 => {
-                let reaction = if chat.messages[idx].reaction.is_some() {
+            "React" => {
+                let reaction = if msg.reaction.is_some() {
                     None
                 } else {
                     Some("♥".to_owned())
                 };
-                chat.messages[idx].reaction = reaction;
+                if let Some(row) = self.chat_mut().and_then(|chat| chat.messages.get_mut(idx)) {
+                    row.reaction = reaction;
+                }
             }
-            2 => {
-                ctx.copy_text(chat.messages[idx].text.clone());
+            "Copy" => {
+                ctx.copy_text(msg.text.clone());
                 self.notify("Copied to clipboard".to_owned(), ctx);
             }
-            3 => {
-                let msg = chat.messages[idx].clone();
+            "Forward" => {
                 if msg.text.trim().is_empty() {
                     self.notify("Only text messages can be forwarded".to_owned(), ctx);
                 } else if let Some(next) = forward_target {
@@ -2709,10 +2911,71 @@ impl ChatApp {
                     );
                 }
             }
-            _ => {
-                chat.messages.remove(idx);
-                self.notify("Message deleted".to_owned(), ctx);
+            "Edit" => {
+                if msg.deleted {
+                    self.notify("A deleted message cannot be edited".to_owned(), ctx);
+                    return;
+                }
+                if msg.id.is_empty() || msg.id.starts_with("local-") {
+                    self.notify(
+                        "Wait for the phone to confirm this message first".to_owned(),
+                        ctx,
+                    );
+                    return;
+                }
+                self.editing_message = Some(idx);
+                self.draft = msg.text.clone();
+                self.focused_message = Some(idx);
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("composer_text")));
+                self.notify("Editing message — press Enter to save".to_owned(), ctx);
+                return;
             }
+            "Delete" => {
+                if msg.deleted {
+                    self.notify("This message is already deleted".to_owned(), ctx);
+                    return;
+                }
+                if self.accounts[self.account].kind.is_whatsapp() && self.wa_paired(self.account) {
+                    if msg.id.is_empty() || msg.id.starts_with("local-") {
+                        self.notify(
+                            "Wait for the phone to confirm this message first".to_owned(),
+                            ctx,
+                        );
+                        return;
+                    }
+                    let Some(jid) = snapshot.peer_id.clone() else {
+                        self.notify("Select a WhatsApp chat to delete messages".to_owned(), ctx);
+                        return;
+                    };
+                    let result = self
+                        .wa_accounts
+                        .get(self.account)
+                        .and_then(|w| w.as_ref())
+                        .ok_or_else(|| "WhatsApp is not available".to_owned())
+                        .and_then(|wa| wa.wa.revoke(&jid, &msg.id));
+                    match result {
+                        Ok(()) => self.notify("Deleting for everyone…".to_owned(), ctx),
+                        Err(err) => self.notify(format!("Could not delete: {err}"), ctx),
+                    }
+                    self.focused_message = None;
+                    return;
+                }
+                if let Some(chat) = self.chat_mut() {
+                    if idx < chat.messages.len() {
+                        chat.messages.remove(idx);
+                    }
+                }
+                self.notify("Message deleted on this device".to_owned(), ctx);
+            }
+            "Hide" => {
+                if let Some(chat) = self.chat_mut() {
+                    if idx < chat.messages.len() {
+                        chat.messages.remove(idx);
+                    }
+                }
+                self.notify("Message hidden on this device".to_owned(), ctx);
+            }
+            _ => return,
         }
         self.persist();
         self.focused_message = None;
@@ -3004,9 +3267,26 @@ impl ChatApp {
                 .open(&mut open)
                 .resizable(false)
                 .collapsible(false)
+                .title_bar(false)
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 110.0))
-                .fixed_size([210.0, 236.0])
+                .fixed_size([220.0, 264.0])
                 .show(ctx, |ui| {
+                    let name = self
+                        .chat()
+                        .map(|c| one_line(&c.name))
+                        .unwrap_or_else(|| "This chat".to_owned());
+                    let mut close_clicked = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).strong());
+                        if ui.small_button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                    if close_clicked {
+                        self.chat_menu_open = false;
+                    }
+                    ui.small("Actions for this conversation");
+                    ui.add_space(6.0);
                     if ui.button("Mark as unread").clicked() {
                         unread = true;
                         self.chat_menu_open = false;
@@ -3189,12 +3469,21 @@ impl ChatApp {
     fn draw_settings(&mut self, ctx: &Context) {
         let p = self.p();
         let mut open = self.settings_open;
+        let mut close_clicked = false;
         Window::new("Settings")
             .open(&mut open)
-            .default_size([680.0, 500.0])
-            .min_size([520.0, 400.0])
+            .default_size([760.0, 560.0])
+            .min_size([560.0, 440.0])
             .resizable(true)
             .vscroll(true)
+            .frame(
+                Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::ZERO)
+                    .shadow(ctx.style_of(ctx.theme()).visuals.window_shadow),
+            )
             .show(ctx, |ui| {
                 let pages = [
                     SettingsPage::Appearance,
@@ -3206,43 +3495,149 @@ impl ChatApp {
                 ];
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(170.0, ui.available_height()),
+                        Vec2::new(196.0, ui.available_height()),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            ui.painter().rect_filled(
-                                ui.available_rect_before_wrap(),
-                                0.0,
-                                p.panel,
+                            let nav = ui.available_rect_before_wrap();
+                            ui.painter().rect_filled(nav, 0.0, p.surface);
+                            let (head, _) =
+                                ui.allocate_exact_size(Vec2::new(180.0, 56.0), Sense::hover());
+                            icon_settings(
+                                ui.painter(),
+                                head.left_center() + Vec2::new(20.0, 0.0),
+                                p.accent,
+                                1.0,
                             );
+                            ui.painter().text(
+                                head.left_center() + Vec2::new(40.0, -10.0),
+                                Align2::LEFT_CENTER,
+                                "SETTINGS",
+                                FontId::proportional(11.0 * self.font_scale),
+                                p.accent,
+                            );
+                            ui.painter().text(
+                                head.left_center() + Vec2::new(40.0, 8.0),
+                                Align2::LEFT_CENTER,
+                                "Carbon controls",
+                                FontId::proportional(11.0 * self.font_scale),
+                                p.secondary,
+                            );
+                            draw_rule(
+                                ui.painter(),
+                                Pos2::new(nav.min.x + 10.0, head.max.y),
+                                Pos2::new(nav.max.x - 10.0, head.max.y),
+                                p,
+                            );
+                            ui.add_space(10.0);
                             for page in pages {
                                 let (r, resp) =
-                                    ui.allocate_exact_size(Vec2::new(162.0, 42.0), Sense::click());
-                                if self.settings_page == page {
-                                    ui.painter()
-                                        .rect_filled(r, CornerRadius::same(10), p.surface_hover);
+                                    ui.allocate_exact_size(Vec2::new(180.0, 46.0), Sense::click());
+                                let row = r.shrink(3.0);
+                                let selected = self.settings_page == page;
+                                let fill = if selected {
+                                    p.accent_soft
+                                } else if resp.hovered() {
+                                    p.surface_hover
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                ui.painter()
+                                    .rect_filled(row, CornerRadius::same(10), fill);
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        Rect::from_min_max(
+                                            row.min,
+                                            Pos2::new(row.min.x + 3.0, row.max.y),
+                                        ),
+                                        CornerRadius::same(2),
+                                        p.accent,
+                                    );
                                 }
+                                settings_page_icon(
+                                    ui.painter(),
+                                    row.left_center() + Vec2::new(25.0, 0.0),
+                                    page,
+                                    if selected { p.accent } else { p.secondary },
+                                );
                                 ui.painter().text(
-                                    r.left_center() + Vec2::new(14.0, 0.0),
+                                    row.left_center() + Vec2::new(47.0, 0.0),
                                     Align2::LEFT_CENTER,
                                     page.label(),
                                     FontId::proportional(13.5 * self.font_scale),
-                                    if self.settings_page == page {
-                                        p.accent
-                                    } else {
-                                        p.text
-                                    },
+                                    if selected { p.accent } else { p.text },
                                 );
                                 if resp.clicked() {
                                     self.settings_page = page;
                                 }
                             }
+                            ui.add_space(8.0);
+                            draw_rule(
+                                ui.painter(),
+                                Pos2::new(nav.min.x + 10.0, ui.cursor().min.y),
+                                Pos2::new(nav.max.x - 10.0, ui.cursor().min.y),
+                                p,
+                            );
+                            ui.add_space(6.0);
+                            ui.small("Changes save as you go");
                         },
                     );
-                    ui.separator();
+                    ui.add_space(10.0);
                     ui.vertical(|ui| {
-                        ui.heading(self.settings_page.label());
-                        ui.add_space(8.0);
-                        match self.settings_page {
+                        ui.add_space(10.0);
+                        let (head, _) =
+                            ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(head, CornerRadius::same(12), p.surface_hover);
+                        icon_settings(
+                            ui.painter(),
+                            head.left_center() + Vec2::new(26.0, 0.0),
+                            p.accent,
+                            0.95,
+                        );
+                        ui.painter().text(
+                            head.left_center() + Vec2::new(48.0, -10.0),
+                            Align2::LEFT_CENTER,
+                            self.settings_page.label(),
+                            FontId::proportional(17.0 * self.font_scale),
+                            p.text,
+                        );
+                        ui.painter().text(
+                            head.left_center() + Vec2::new(48.0, 10.0),
+                            Align2::LEFT_CENTER,
+                            self.settings_page.description(),
+                            FontId::proportional(11.0 * self.font_scale),
+                            p.secondary,
+                        );
+                        let done = Rect::from_center_size(
+                            Pos2::new(head.max.x - 42.0, head.center().y),
+                            Vec2::new(60.0, 28.0),
+                        );
+                        ui.painter().rect_filled(done, CornerRadius::same(8), p.surface);
+                        ui.painter().text(
+                            done.center(),
+                            Align2::CENTER_CENTER,
+                            "Done",
+                            FontId::proportional(12.0 * self.font_scale),
+                            p.accent,
+                        );
+                        let done_resp =
+                            ui.interact(done, ui.scope_id().with("settings_done"), Sense::click());
+                        if done_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if done_resp.clicked() {
+                            self.persist();
+                            self.settings_open = false;
+                            close_clicked = true;
+                        }
+                        ui.add_space(10.0);
+                        Frame::new()
+                            .fill(p.surface)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                match self.settings_page {
                             SettingsPage::Appearance => {
                                 ui.label("AMOLED black keeps the window at true black.");
                                 for choice in [
@@ -3541,13 +3936,17 @@ impl ChatApp {
                                 ui.small("Ctrl+F — find in this chat, or search chats before linking");
                                 ui.small("Ctrl+N — start a new chat");
                                 ui.small("Ctrl+S — open or close Settings");
-                                ui.small("Enter — send; Shift+Enter — new line (or Ctrl+Enter when Enter sends is off)");
+                                ui.small("Enter — send or save an edit; Shift+Enter — new line (or Ctrl+Enter when Enter sends is off)");
                                 ui.small("Escape — close a window, picker or search bar");
                             }
                         }
+                            });
                     });
                 });
             });
+        if close_clicked {
+            open = false;
+        }
         // Settings apply immediately and are remembered on close, like ZapFast.
         if self.settings_open && !open {
             self.persist();
@@ -3710,6 +4109,16 @@ struct Detail {
     body: String,
     extra_height: f32,
     top_offset: f32,
+}
+
+/// Only messages we sent can be changed on the phone; other rows can just be
+/// hidden from this window without touching the linked account.
+fn message_action_labels(outgoing: bool) -> Vec<&'static str> {
+    if outgoing {
+        vec!["Reply", "React", "Copy", "Forward", "Edit", "Delete"]
+    } else {
+        vec!["Reply", "React", "Copy", "Forward", "Hide"]
+    }
 }
 
 fn message_detail(msg: &Message) -> Detail {
@@ -3941,15 +4350,31 @@ fn chip_avatar(
     initials: &str,
     scale: f32,
 ) {
+    // A soft ring makes the avatar feel like a real account photo frame, not a
+    // placeholder block. The fill is the account's own colour.
     painter.circle_filled(center, r, fill);
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+    );
+    let label = if initials.trim().is_empty() {
+        "?"
+    } else {
+        initials
+    };
     painter.text(
         center,
         Align2::CENTER_CENTER,
-        initials,
-        FontId::proportional(11.0 * scale.min(1.1)),
-        Color32::from_rgb(0xf2, 0xf6, 0xf7),
+        label,
+        FontId::proportional((r * 0.72).clamp(10.0, 15.0) * scale.min(1.1)),
+        Color32::from_rgb(0xf8, 0xfb, 0xfc),
     );
-    painter.circle_filled(center + Vec2::new(r * 0.72, r * 0.72), 4.0, badge);
+    if badge != Color32::TRANSPARENT {
+        let dot = center + Vec2::new(r * 0.72, r * 0.72);
+        painter.circle_filled(dot, 4.4, Color32::from_rgb(0x0b, 0x14, 0x1a));
+        painter.circle_filled(dot, 3.2, badge);
+    }
 }
 
 fn icon_plus(painter: &egui::Painter, c: Pos2, color: Color32) {
@@ -3969,6 +4394,108 @@ fn icon_menu(painter: &egui::Painter, c: Pos2, color: Color32) {
             [c - Vec2::new(6.0, dy), c + Vec2::new(6.0, dy)],
             Stroke::new(1.5, color),
         );
+    }
+}
+
+/// A true cogwheel: eight teeth around a ring, with a hollow centre. This is
+/// the Settings entry point, so it must not read as a generic three-dot menu.
+fn icon_settings(painter: &egui::Painter, c: Pos2, color: Color32, scale: f32) {
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let dir = Vec2::new(a.cos(), a.sin());
+        let side = Vec2::new(-dir.y, dir.x);
+        let inner = c + dir * (5.7 * scale);
+        let outer = c + dir * (9.2 * scale);
+        let half = 1.5 * scale;
+        let tooth = vec![
+            inner - side * half,
+            outer - side * half,
+            outer + side * half,
+            inner + side * half,
+        ];
+        painter.add(Shape::convex_polygon(tooth, color, Stroke::NONE));
+    }
+    let stroke = Stroke::new(1.7 * scale, color);
+    painter.circle_stroke(c, 6.2 * scale, stroke);
+    painter.circle_stroke(c, 2.6 * scale, stroke);
+}
+
+/// Small pictograms for the Settings navigation, drawn from plain shapes so
+/// each page can be recognised without relying on text alone.
+fn settings_page_icon(painter: &egui::Painter, c: Pos2, page: SettingsPage, color: Color32) {
+    let s = Stroke::new(1.4, color);
+    match page {
+        SettingsPage::Appearance => {
+            painter.circle_stroke(c, 7.0, s);
+            painter.circle_filled(c + Vec2::new(-2.8, -2.2), 1.5, color);
+            painter.circle_filled(c + Vec2::new(2.8, -2.2), 1.5, color);
+            painter.circle_filled(c + Vec2::new(0.0, 3.2), 1.5, color);
+        }
+        SettingsPage::Accounts => {
+            painter.circle_stroke(c + Vec2::new(-3.6, -3.4), 2.4, s);
+            painter.circle_stroke(c + Vec2::new(3.6, -3.4), 2.4, s);
+            painter.line(
+                vec![
+                    c + Vec2::new(-8.0, 6.5),
+                    c + Vec2::new(-7.0, 2.0),
+                    c + Vec2::new(-3.6, 0.6),
+                    c + Vec2::new(3.6, 0.6),
+                    c + Vec2::new(7.0, 2.0),
+                    c + Vec2::new(8.0, 6.5),
+                ],
+                s,
+            );
+        }
+        SettingsPage::Chats => {
+            painter.add(Shape::closed_line(
+                vec![
+                    c + Vec2::new(-7.5, -6.0),
+                    c + Vec2::new(7.5, -6.0),
+                    c + Vec2::new(7.5, 4.0),
+                    c + Vec2::new(1.5, 4.0),
+                    c + Vec2::new(-2.0, 8.0),
+                    c + Vec2::new(-2.0, 4.0),
+                    c + Vec2::new(-7.5, 4.0),
+                ],
+                s,
+            ));
+        }
+        SettingsPage::Privacy => {
+            painter.add(Shape::closed_line(
+                vec![
+                    c + Vec2::new(0.0, -8.0),
+                    c + Vec2::new(7.0, -5.0),
+                    c + Vec2::new(6.0, 2.0),
+                    c + Vec2::new(0.0, 8.0),
+                    c + Vec2::new(-6.0, 2.0),
+                    c + Vec2::new(-7.0, -5.0),
+                ],
+                s,
+            ));
+            painter.circle_stroke(c + Vec2::new(0.0, -1.0), 2.0, s);
+            painter.line_segment([c + Vec2::new(0.0, 1.0), c + Vec2::new(0.0, 4.0)], s);
+        }
+        SettingsPage::Notifications => {
+            painter.line(
+                vec![
+                    c + Vec2::new(-6.0, 4.0),
+                    c + Vec2::new(-5.0, -2.0),
+                    c + Vec2::new(-2.5, -6.0),
+                    c + Vec2::new(2.5, -6.0),
+                    c + Vec2::new(5.0, -2.0),
+                    c + Vec2::new(6.0, 4.0),
+                ],
+                s,
+            );
+            painter.line_segment([c + Vec2::new(-7.0, 4.5), c + Vec2::new(7.0, 4.5)], s);
+            painter.circle_stroke(c + Vec2::new(0.0, 7.0), 1.6, s);
+        }
+        SettingsPage::Advanced => {
+            for (dy, x) in [(-5.0, -2.0), (0.0, 3.0), (5.0, -3.0)] {
+                painter.line_segment([c + Vec2::new(-8.0, dy), c + Vec2::new(8.0, dy)], s);
+                painter.circle_filled(c + Vec2::new(x, dy), 2.2, color);
+            }
+        }
     }
 }
 

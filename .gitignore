@@ -1,6 +1,7 @@
 /target/
 /data/
 /shots/
+/app/
 /checks/
 /dist/
 /build/

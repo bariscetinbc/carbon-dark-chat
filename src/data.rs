@@ -116,6 +116,10 @@ pub struct Message {
     pub reaction: Option<String>,
     pub reply: Option<String>,
     pub kind: MessageKind,
+    /// The text was changed after sending; WhatsApp draws an "edited" label.
+    pub edited: bool,
+    /// The message was revoked; the original text is no longer shown.
+    pub deleted: bool,
     /// Wall-clock time when this message appeared, for the entrance animation.
     /// Never saved: a reload should not replay old animations.
     pub born: f64,
@@ -137,6 +141,8 @@ impl Message {
             reaction: None,
             reply: None,
             kind: MessageKind::Text,
+            edited: false,
+            deleted: false,
             born: 0.0,
         }
     }
@@ -151,7 +157,13 @@ pub fn merge_message(messages: &mut Vec<Message>, incoming: Message) -> bool {
             .iter_mut()
             .find(|m| !m.id.is_empty() && m.id == incoming.id)
         {
-            existing.text = incoming.text;
+            // An edit or revoke echo must not be undone by a later history
+            // sync carrying the original text under the same WhatsApp id.
+            if !existing.deleted && (!existing.edited || incoming.edited) {
+                existing.text = incoming.text;
+            }
+            existing.edited |= incoming.edited;
+            existing.deleted |= incoming.deleted;
             existing.time = incoming.time;
             existing.timestamp = incoming.timestamp.max(existing.timestamp);
             if incoming.outgoing {
@@ -259,9 +271,19 @@ pub fn chat_transcript(name: &str, messages: &[Message]) -> String {
         } else {
             String::new()
         };
+        let body = if message.deleted {
+            "This message was deleted".to_owned()
+        } else {
+            message.text.clone()
+        };
+        let marker = if message.edited && !message.deleted {
+            " (edited)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "[{}] {}: {}{}\n",
-            message.time, who, message.text, status
+            "[{}] {}: {}{}{}\n",
+            message.time, who, body, marker, status
         ));
     }
     out
@@ -670,6 +692,27 @@ mod tests {
         ));
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text, "hello edited");
+    }
+
+    #[test]
+    fn edits_and_revokes_survive_a_later_history_echo() {
+        let mut messages = Vec::new();
+        assert!(merge_message(&mut messages, msg("a", "hello", true, 100)));
+        messages[0].text = "hello revised".to_owned();
+        messages[0].edited = true;
+        assert!(!merge_message(&mut messages, msg("a", "hello", true, 100)));
+        assert_eq!(messages[0].text, "hello revised");
+        assert!(messages[0].edited);
+
+        messages[0].text = "This message was deleted".to_owned();
+        messages[0].edited = false;
+        messages[0].deleted = true;
+        assert!(!merge_message(
+            &mut messages,
+            msg("a", "hello revised", true, 100)
+        ));
+        assert_eq!(messages[0].text, "This message was deleted");
+        assert!(messages[0].deleted);
     }
 
     #[test]
