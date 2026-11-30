@@ -93,8 +93,10 @@ pub fn serialize(accounts: &[Account], display_name: &str) -> String {
     // readers; this app no longer uses either value.
     out.push_str(&format!("S2\t{}\twhatsapp\n", esc(display_name)));
     for account in accounts {
+        // A3 adds the confirmed-login flag. A2 lines are still read so an
+        // older saved state keeps its chats and is treated as returning.
         out.push_str(&format!(
-            "A2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "A3\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             account.kind.code(),
             esc(&account.name),
             esc(&account.initials),
@@ -103,6 +105,7 @@ pub fn serialize(accounts: &[Account], display_name: &str) -> String {
             esc(&account.service_id),
             flag(account.muted),
             flag(account.is_default),
+            flag(account.logged_in),
         ));
         for (jid, name) in &account.contact_names {
             out.push_str(&format!("N\t{}\t{}\n", esc(jid), esc(name)));
@@ -175,9 +178,12 @@ pub fn parse(text: &str) -> Option<SavedState> {
     }
     let display_name = unesc(fields[1]);
     let mut accounts: Vec<Account> = Vec::new();
+    // Legacy account lines have no login flag. If they hold saved chats or
+    // contact names, they came from a phone that was linked before.
+    let mut legacy_login: Vec<bool> = Vec::new();
 
     for line in lines {
-        if let Some(rest) = line.strip_prefix("A2\t") {
+        if let Some(rest) = line.strip_prefix("A3\t") {
             let f: Vec<&str> = rest.split('\t').collect();
             if f.len() < 6 {
                 continue;
@@ -193,8 +199,30 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 service_id: unesc(f[5]),
                 muted: parse_flag(f.get(6)),
                 is_default: parse_flag(f.get(7)),
+                logged_in: parse_flag(f.get(8)),
                 contact_names: std::collections::BTreeMap::new(),
             });
+            legacy_login.push(false);
+        } else if let Some(rest) = line.strip_prefix("A2\t") {
+            let f: Vec<&str> = rest.split('\t').collect();
+            if f.len() < 6 {
+                continue;
+            }
+            let kind = AccountKind::from_code(f[0]);
+            let name = unesc(f[1]);
+            accounts.push(Account {
+                kind,
+                name: name.clone(),
+                initials: unesc(f[2]),
+                avatar: color(f[3]),
+                chats: Vec::new(),
+                service_id: unesc(f[5]),
+                muted: parse_flag(f.get(6)),
+                is_default: parse_flag(f.get(7)),
+                logged_in: false,
+                contact_names: std::collections::BTreeMap::new(),
+            });
+            legacy_login.push(true);
         } else if let Some(rest) = line.strip_prefix("A\t") {
             let f: Vec<&str> = rest.split('\t').collect();
             if f.len() < 4 {
@@ -211,8 +239,10 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 muted: false,
                 // Opening an account is a deliberate choice, never an import side effect.
                 is_default: false,
+                logged_in: false,
                 contact_names: std::collections::BTreeMap::new(),
             });
+            legacy_login.push(true);
         } else if let Some(rest) = line.strip_prefix("N\t") {
             let f: Vec<&str> = rest.split('\t').collect();
             let (Some(jid), Some(name)) = (f.first(), f.get(1)) else {
@@ -286,7 +316,7 @@ pub fn parse(text: &str) -> Option<SavedState> {
                 } else {
                     String::new()
                 },
-                outgoing: parse_flag(f.get(0)),
+                outgoing: parse_flag(f.first()),
                 text: unesc(f[1]),
                 time: unesc(f[2]),
                 timestamp: if with_time {
@@ -316,6 +346,13 @@ pub fn parse(text: &str) -> Option<SavedState> {
         return None;
     }
     for (i, a) in accounts.iter_mut().enumerate() {
+        // Older builds saved chats but not the link flag. Their saved history
+        // means the phone was linked before, so those accounts come back open.
+        if legacy_login.get(i).copied().unwrap_or(false)
+            && (!a.chats.is_empty() || !a.contact_names.is_empty())
+        {
+            a.logged_in = true;
+        }
         if a.initials.trim().is_empty() {
             a.initials = initials_for(&a.name);
         }
@@ -402,6 +439,26 @@ mod tests {
         assert_eq!(row.timestamp, 1_732_891_200);
         assert_eq!(row.delivery, Delivery::Read);
         assert_eq!(row.id, "abc123");
+    }
+
+    #[test]
+    fn confirmed_login_survives_save_and_load() {
+        let mut account = crate::data::empty_whatsapp_account(0);
+        assert!(!account.logged_in);
+        account.logged_in = true;
+        let loaded = parse(&serialize(&[account], "You")).expect("saved state should parse");
+        assert!(loaded.accounts[0].logged_in);
+    }
+
+    #[test]
+    fn saved_history_marks_an_older_account_as_returning() {
+        // Older builds wrote A2 lines without a login flag.
+        let text = "S2\tYou\twhatsapp\n\
+            A2\twhatsapp\tWhatsApp\tWA\t0d8a72\t0\twhatsapp-0\t0\t1\n\
+            C\tAda\tA\t0d8a72\tWhatsApp\t10:00\thello\t0\t0\t0\t0\t0\t905337248863@s.whatsapp.net\n";
+        let loaded = parse(text).expect("legacy state should parse");
+        assert!(loaded.accounts[0].logged_in);
+        assert_eq!(loaded.accounts[0].chats.len(), 1);
     }
 
     #[test]

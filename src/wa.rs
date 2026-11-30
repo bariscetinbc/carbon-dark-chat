@@ -147,12 +147,6 @@ impl WhatsApp {
         let _ = self.control.send(SessionCommand { clear_store: true });
     }
 
-    /// Restart the session with the same saved link, so the phone confirms it
-    /// again without deleting anything.
-    pub fn reconnect(&self) {
-        let _ = self.control.send(SessionCommand { clear_store: false });
-    }
-
     /// Send a plain text message to a real WhatsApp chat. `local_id` comes
     /// from the UI so the echoed message and the phone's receipt refer to the
     /// same row even when identical texts arrive within one minute.
@@ -345,13 +339,8 @@ fn translate(
                 if !item.info.source.is_from_me && !item.info.push_name.is_empty() {
                     send_contact_name(ui, &sender_jid, &item.info.push_name);
                 }
-                let chat_name = if item.info.source.is_group {
-                    None
-                } else if item.info.source.is_from_me {
-                    None
-                } else {
-                    Some(sender.clone())
-                };
+                let chat_name = (!item.info.source.is_group && !item.info.source.is_from_me)
+                    .then(|| sender.clone());
                 let stamp = item.info.timestamp.as_secs();
                 let message = WaMessage {
                     id: item.info.id.to_string(),

@@ -500,6 +500,9 @@ pub struct Account {
     /// Per-account options: silence its notifications and open it at startup.
     pub muted: bool,
     pub is_default: bool,
+    /// True once a phone has confirmed this companion. Returning accounts open
+    /// their saved chats straight away; only new or unlinked ones scan a code.
+    pub logged_in: bool,
     /// JID -> readable contact name learned from history sync, push names and
     /// address-book entries. Kept separately from chats so a name that arrives
     /// before its conversation still applies when the chat is created later.
@@ -547,6 +550,7 @@ pub fn empty_whatsapp_account(id: usize) -> Account {
         muted: false,
         // A new account never becomes an active session by itself.
         is_default: false,
+        logged_in: false,
         contact_names: BTreeMap::new(),
     }
 }
@@ -571,6 +575,7 @@ pub fn external_account(kind: AccountKind, id: usize, url: &str) -> Account {
         },
         muted: false,
         is_default: false,
+        logged_in: false,
         contact_names: BTreeMap::new(),
     }
 }

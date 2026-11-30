@@ -192,18 +192,31 @@ impl ChatApp {
         for (i, a) in accounts.iter().enumerate() {
             wa_accounts.push(Self::start_wa_for(a, i));
         }
-        // A saved "default" is only a shortcut in the chooser. Startup never
-        // activates it: the app opens on an empty session instead.
-        let fallback_account = accounts
-            .iter()
-            .position(|a| a.is_default)
-            .unwrap_or(0);
+        // A login without its companion store cannot reconnect; it needs a
+        // fresh code instead of a permanently empty chat screen.
+        for (i, account) in accounts.iter_mut().enumerate() {
+            let saved_link = wa_accounts
+                .get(i)
+                .and_then(|w| w.as_ref())
+                .is_some_and(|w| w.saved_link);
+            if account.kind.is_whatsapp() && account.logged_in && !saved_link {
+                account.logged_in = false;
+            }
+        }
+        let startup_account = Self::startup_account(&accounts, |i| {
+            wa_accounts
+                .get(i)
+                .and_then(|w| w.as_ref())
+                .is_some_and(|w| w.paired)
+        });
+        let startup_chat = first_chat_name(&accounts, startup_account).unwrap_or_default();
+        let has_accounts = !accounts.is_empty();
         let mut app = Self {
             accounts,
             wa_accounts,
-            account: fallback_account,
-            session_active: false,
-            chat: String::new(),
+            account: startup_account,
+            session_active: has_accounts,
+            chat: startup_chat,
             filter: Filter::All,
             search: String::new(),
             draft: String::new(),
@@ -250,6 +263,30 @@ impl ChatApp {
         app
     }
 
+    /// Startup opens WhatsApp directly: a confirmed returning account first,
+    /// then the saved quick pick, then the first WhatsApp account (which shows
+    /// its QR screen until it is linked).
+    fn startup_account(accounts: &[Account], paired: impl Fn(usize) -> bool) -> usize {
+        accounts
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.kind.is_whatsapp() && paired(*i))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                accounts
+                    .iter()
+                    .position(|a| a.is_default && a.kind.is_whatsapp())
+            })
+            .or_else(|| accounts.iter().position(|a| a.kind.is_whatsapp()))
+            .unwrap_or(0)
+    }
+
+    /// A returning account needs both a remembered phone confirmation and its
+    /// companion store. Without the store there is nothing to reconnect to.
+    fn opens_saved_chats(account: &Account, saved_link: bool) -> bool {
+        account.kind.is_whatsapp() && account.logged_in && saved_link
+    }
+
     fn start_wa_for(account: &Account, idx: usize) -> Option<WaAccount> {
         if account.kind != AccountKind::WhatsApp {
             return None;
@@ -261,10 +298,12 @@ impl ChatApp {
         };
         let _ = std::fs::create_dir_all(state::data_dir());
         let path = state::data_dir().join(format!("{id}.db"));
-        // Keep a saved companion link so the phone can confirm it again on
-        // launch. Chat content is still hidden until that confirmation arrives.
+        // A confirmed link is remembered on the account, so returning users
+        // open straight into their saved chats. Only a new or unlinked account
+        // is shown the QR screen.
         let saved_link = std::fs::metadata(&path).is_ok_and(|m| m.len() > 0);
-        let initial_status = if saved_link {
+        let returning = Self::opens_saved_chats(account, saved_link);
+        let initial_status = if returning {
             "Reconnecting to your phone…".to_owned()
         } else {
             "Opening WhatsApp…".to_owned()
@@ -275,7 +314,7 @@ impl ChatApp {
             Ok(wa) => Some(WaAccount {
                 wa,
                 status: initial_status,
-                paired: false,
+                paired: returning,
                 saved_link,
                 qr: None,
                 qr_texture: None,
@@ -283,7 +322,7 @@ impl ChatApp {
             Err(err) => Some(WaAccount {
                 wa: WhatsApp::start(fallback).expect("wa"),
                 status: format!("Could not start: {err}"),
-                paired: false,
+                paired: Self::opens_saved_chats(account, fallback_saved),
                 saved_link: fallback_saved,
                 qr: None,
                 qr_texture: None,
@@ -378,8 +417,9 @@ impl ChatApp {
         }
     }
 
-    /// A WhatsApp account may only show chat content after the phone confirms
-    /// the device, either by a fresh scan or by a saved-link reconnect.
+    /// A returning WhatsApp account starts with its saved chats open. A new
+    /// account only opens them once the phone confirms the device by scan or
+    /// by a confirmed reconnect.
     fn wa_paired(&self, ai: usize) -> bool {
         self.wa_accounts
             .get(ai)
@@ -606,9 +646,14 @@ impl ChatApp {
                     UiEvent::Qr(code) => {
                         let was_paired = self.wa_paired(ai);
                         if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.qr_texture=None; wa.qr=Some(code); wa.paired=false; }
-                        // A new QR means this device is not confirmed, so saved
-                        // names and previews must not linger on screen.
-                        if was_paired { self.clear_account_history(ai); changed = true; }
+                        // A QR for a previously linked account means the phone
+                        // no longer accepts that link, so saved chats must not
+                        // linger as if the account were still logged in.
+                        if was_paired {
+                            self.accounts[ai].logged_in = false;
+                            self.clear_account_history(ai);
+                            changed = true;
+                        }
                     },
                     UiEvent::Status(text) => if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.status=text; },
                     UiEvent::Paired => {
@@ -618,6 +663,9 @@ impl ChatApp {
                         let was_paired = self.wa_paired(ai);
                         if !was_paired { self.clear_account_history(ai); }
                         if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=true; clear_qr(wa); wa.saved_link=true; }
+                        // Remember the confirmation so the next launch reopens
+                        // these chats instead of locking them again.
+                        self.accounts[ai].logged_in = true;
                         if self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
                         changed = true;
                     },
@@ -635,11 +683,13 @@ impl ChatApp {
                             if can_unlock { wa.paired=true; clear_qr(wa); }
                         }
                         if can_unlock && self.adding_whatsapp == Some(ai) { self.adding_whatsapp = None; }
+                        if can_unlock && !was_paired { self.accounts[ai].logged_in = true; }
                         changed |= can_unlock && !was_paired;
                     },
                     UiEvent::Unlinked | UiEvent::QrExpired => {
                         self.clear_account_history(ai);
                         if let Some(wa)=self.wa_accounts[ai].as_mut() { wa.paired=false; wa.saved_link=false; clear_qr(wa); }
+                        self.accounts[ai].logged_in = false;
                         changed = true;
                     },
                     UiEvent::Chats(chats) => { self.merge_chats(ai, chats); changed = true; },
@@ -1067,7 +1117,8 @@ impl ChatApp {
         self.theme.palette()
     }
 
-    /// Opening an account is always an explicit action, never a startup side effect.
+    /// Switching to another account is an explicit action; startup opens the
+    /// saved WhatsApp session on its own.
     fn activate_account(&mut self, i: usize) {
         if i >= self.accounts.len() {
             self.session_active = false;
@@ -1478,9 +1529,8 @@ impl ChatApp {
             }
         }
 
-        // Privacy while unconfirmed: an unlinked WhatsApp account gets no
-        // chat list, names, previews or unread counts. A fresh scan or a
-        // confirmed reconnect on the right unlocks this panel.
+        // Only a brand-new or unlinked account waits here. Returning accounts
+        // keep their chat list; this panel asks the person to scan a code.
         if self.accounts[self.account].kind.is_whatsapp() && !self.wa_paired(self.account) {
             let body = Rect::from_min_max(
                 Pos2::new(rect.min.x, header.max.y),
@@ -1500,7 +1550,7 @@ impl ChatApp {
             ui.painter().text(
                 center + Vec2::new(0.0, 4.0),
                 Align2::CENTER_CENTER,
-                "Chats are locked",
+                "Not linked yet",
                 FontId::proportional(17.0 * self.font_scale),
                 p.text,
             );
@@ -1522,7 +1572,7 @@ impl ChatApp {
             ui.painter().text(
                 center + Vec2::new(0.0, 58.0),
                 Align2::CENTER_CENTER,
-                "Waiting for your phone to confirm this device.",
+                "Scan the code on the right to link this account.",
                 FontId::proportional(11.5 * self.font_scale),
                 p.dim,
             );
@@ -1572,15 +1622,25 @@ impl ChatApp {
 
         let filter_y = search_rect.max.y + 14.0;
         let filters = [Filter::All, Filter::Unread, Filter::Private, Filter::Favorites];
-        let mut x = rect.min.x + 18.0;
-        for f in filters {
+        let filter_font = FontId::proportional(12.5 * self.font_scale);
+        // Measure the real labels and share whatever room the sidebar has, so
+        // the last chip never reaches into the conversation pane.
+        let widths: Vec<f32> = filters
+            .iter()
+            .map(|f| text_width(ui, f.label(), filter_font.clone()) + 22.0)
+            .collect();
+        let room = (rect.max.x - 14.0) - (rect.min.x + 16.0);
+        let used: f32 = widths.iter().sum();
+        let gap = ((room - used) / (filters.len() - 1) as f32).clamp(2.0, 9.0);
+        let slack = (room - used - gap * (filters.len() - 1) as f32).max(0.0);
+        let mut x = rect.min.x + 16.0 + (slack * 0.5).min(8.0);
+        for (f, width) in filters.iter().zip(widths) {
             let label = f.label();
-            let width = label.chars().count() as f32 * 6.8 * self.font_scale + 28.0;
             let r = Rect::from_min_max(
                 Pos2::new(x, filter_y),
                 Pos2::new(x + width, filter_y + 34.0),
             );
-            let selected = self.filter == f;
+            let selected = self.filter == *f;
             ui.painter().rect_filled(
                 r,
                 CornerRadius::same(17),
@@ -1590,16 +1650,16 @@ impl ChatApp {
                 r.center(),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(12.5 * self.font_scale),
+                filter_font.clone(),
                 if selected { p.accent } else { p.secondary },
             );
             if ui
                 .interact(r, ui.scope_id().with(("filter", f.label())), Sense::click())
                 .clicked()
             {
-                self.filter = f;
+                self.filter = *f;
             }
-            x += width + 9.0;
+            x += width + gap;
         }
 
         let list_top = filter_y + 44.0;
@@ -1788,6 +1848,14 @@ impl ChatApp {
                 p.text,
             );
             let status_font = FontId::proportional(12.0 * self.font_scale);
+            // Keep the animated dots in the same text run: drawing them at a
+            // fixed x would sit on top of a longer status line.
+            let status = if typing {
+                let dots = ((now * 3.0) as usize % 3) + 1;
+                format!("{}{}", status, ".".repeat(dots))
+            } else {
+                status
+            };
             let status_line = clipped_text(ui, &status, status_font.clone(), title_room);
             ui.painter().text(
                 Pos2::new(header.min.x + 80.0, header.min.y + 66.0),
@@ -1796,17 +1864,6 @@ impl ChatApp {
                 status_font,
                 status_color,
             );
-            if typing {
-                let dots = ((now * 3.0) as usize % 3) + 1;
-                let dot_text = ".".repeat(dots);
-                ui.painter().text(
-                    Pos2::new(header.min.x + 126.0, header.min.y + 66.0),
-                    Align2::LEFT_CENTER,
-                    dot_text,
-                    FontId::proportional(14.0 * self.font_scale),
-                    status_color,
-                );
-            }
             let icons = [header.max.x - 106.0, header.max.x - 60.0];
             icon_search(ui.painter(), Pos2::new(icons[0], header.center().y), p.secondary, 6.5);
             icon_menu(ui.painter(), Pos2::new(icons[1], header.center().y), p.secondary);
@@ -2523,8 +2580,8 @@ impl ChatApp {
             if open && !self.menu_opened_this_frame {
                 let clicked_elsewhere = ctx.input(|i| {
                     i.pointer.primary_clicked()
-                        && i.pointer.interact_pos().map_or(true, |pos| {
-                            menu_rect.map_or(true, |rect| !rect.contains(pos))
+                        && i.pointer.interact_pos().is_none_or(|pos| {
+                            menu_rect.is_none_or(|rect| !rect.contains(pos))
                         })
                 });
                 if clicked_elsewhere {
@@ -2943,6 +3000,7 @@ impl ChatApp {
                                             wa.status = "Preparing a fresh link code…".to_owned();
                                         }
                                         self.accounts[i].chats.clear();
+                                        self.accounts[i].logged_in = false;
                                         self.persist();
                                     }
                                     ui.add_space(6.0);
@@ -3094,21 +3152,8 @@ impl ChatApp {
                                 }
                                 ui.label("Unlock code: 1234");
                                 ui.separator();
-                                ui.label("Your saved link reconnects on launch, but chats stay hidden until the phone confirms this device.");
-                                ui.small("A new device still needs a QR scan. You can hide chats again at any time.");
-                                let can_lock = self.accounts.get(self.account).is_some_and(|a| a.kind.is_whatsapp())
-                                    && self.wa_paired(self.account);
-                                if can_lock && ui.button("Lock chats now").clicked() {
-                                    if let Some(wa) = self.wa_accounts.get_mut(self.account).and_then(|w| w.as_mut()) {
-                                        wa.paired = false;
-                                        clear_qr(wa);
-                                        wa.status = "Chats locked — waiting for your phone".to_owned();
-                                        wa.wa.reconnect();
-                                    }
-                                    self.chat.clear();
-                                    self.typing = None;
-                                    self.notify("Chats locked until your phone confirms this device".to_owned(), ctx);
-                                }
+                                ui.label("Accounts that were linked before reopen with their saved chats.");
+                                ui.small("Only a new or unlinked account needs a QR scan. Unlink an account in Accounts to start fresh.");
                             }
                             SettingsPage::Notifications => {
                                 ui.checkbox(&mut self.notifications, "Show in-app notifications");
@@ -3344,7 +3389,10 @@ fn chrono_like_time() -> String {
     let hour = secs / 3600;
     let min = (secs % 3600) / 60;
     let suffix = if hour >= 12 { "PM" } else { "AM" };
-    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
     format!("{h12}:{min:02} {suffix}")
 }
 
@@ -3439,7 +3487,7 @@ fn clipped_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
         let mut low = 0usize;
         let mut high = chars.len();
         while low < high {
-            let mid = (low + high + 1) / 2;
+            let mid = (low + high).div_ceil(2);
             let candidate: String = chars[..mid].iter().collect();
             let width = fonts
                 .layout_no_wrap(format!("{candidate}…"), font.clone(), Color32::WHITE)
@@ -3583,4 +3631,43 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(ChatApp::new(&cc.egui_ctx, shot.clone())))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returning_account_opens_saved_chats() {
+        let mut account = data::empty_whatsapp_account(0);
+        assert!(!ChatApp::opens_saved_chats(&account, true));
+        account.logged_in = true;
+        assert!(ChatApp::opens_saved_chats(&account, true));
+        // A confirmed login without its store still needs a fresh scan.
+        assert!(!ChatApp::opens_saved_chats(&account, false));
+    }
+
+    #[test]
+    fn startup_prefers_a_returning_whatsapp_account() {
+        let mut returning = data::empty_whatsapp_account(0);
+        returning.logged_in = true;
+        let mut quick_pick = data::empty_whatsapp_account(1);
+        quick_pick.is_default = true;
+        let accounts = vec![returning, quick_pick];
+        assert_eq!(ChatApp::startup_account(&accounts, |i| i == 0), 0);
+        // Without a confirmed link, the saved quick pick still opens WhatsApp.
+        assert_eq!(ChatApp::startup_account(&accounts, |_| false), 1);
+    }
+
+    #[test]
+    fn startup_opens_whatsapp_before_other_services() {
+        let telegram = data::external_account(
+            data::AccountKind::Telegram,
+            0,
+            "https://example.invalid/",
+        );
+        let whatsapp = data::empty_whatsapp_account(1);
+        let accounts = vec![telegram, whatsapp];
+        assert_eq!(ChatApp::startup_account(&accounts, |_| false), 1);
+    }
 }

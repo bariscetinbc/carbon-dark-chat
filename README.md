@@ -2,7 +2,7 @@
 
 A dark desktop messaging companion built with Rust and `eframe`/`egui`.
 
-Carbon opens on an empty session. Saved accounts stay in the switcher, but they are not opened automatically. When you open a saved WhatsApp account, its link reconnects in the background; chat content stays hidden until the phone confirms that device. A new device still needs a QR scan.
+Carbon opens straight into WhatsApp. A previously linked account reopens its saved chats and reconnects in the background; a brand-new or unlinked account opens the QR screen. Other saved services stay in the switcher and open when you pick them.
 
 When you link, your phone's Linked Devices list shows **Carbon**. If an older link still says "rust", unlink that device on the phone and scan the new code again.
 
@@ -47,7 +47,7 @@ On Windows the capture window is also placed behind other windows. On macOS and 
 
 ## Privacy
 
-Carbon keeps a saved companion link so it can reconnect after a restart. Chat content still stays hidden until the phone confirms that link, either by reconnecting or by a fresh QR scan for a new device. The Privacy settings can hide chats again at any time. Local state lives in your user data folder (`~/.local/share/carbon` on Linux, `%APPDATA%\carbon` on Windows and `~/Library/Application Support/carbon` on macOS), never in the folder the app was built in.
+Carbon remembers which accounts were confirmed by a phone. Those accounts reopen with their saved chats on the next launch while the link reconnects quietly. A new or deliberately unlinked account is asked to scan a QR code; unlinking also clears its saved chats. Local state lives in your user data folder (`~/.local/share/carbon` on Linux, `%APPDATA%\carbon` on Windows and `~/Library/Application Support/carbon` on macOS), never in the folder the app was built in.
 
 ## Credits
 
